@@ -2,7 +2,7 @@
 
 COMMANDS = frozenset({
     "ping", "get", "set", "exists", "delete", "expire", "ttl", "rename",
-    "get_field", "get_fields", "has_field", "set_fields", "delete_fields", "scan_fields",
+    "get_field", "get_fields", "has_field", "set_fields", "delete_fields", "scan_fields", "same_records",
     "queue_score", "queue_size", "put_queue_item", "queue_slice", "queue_items_by_score",
 })
 

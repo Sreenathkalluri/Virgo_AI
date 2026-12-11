@@ -1,6 +1,6 @@
 """HTTP contracts for the dashboard request and session cache policy."""
 
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from unittest import TestCase
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -88,3 +88,28 @@ class DashboardContractTests(TestCase):
         })
         self.assertEqual(current.headers["Cache-Control"], "no-store")
         self.assertNotIn("private-record-id", current.text)
+
+
+    def test_pacing_preserves_zero_and_missing_nights_and_compares_matching_archives(self):
+        self.authorize()
+        start = date.fromisoformat(self.day)
+        archived_day = start - timedelta(days=364)
+        with patch("routes.pms.authorized_property", return_value=self.prop), \
+                patch("routes.pms.cache"), patch("routes.pms.PMSQueries") as queries:
+            query = queries.return_value
+            query.execute.return_value = {
+                "by_night": {self.day: 0}, "basis": "configured_rooms", "data": {"fresh": True},
+            }
+            query.history.side_effect = lambda _, day: {
+                "booked_occupancy_percent": 71, "basis": "configured_rooms",
+                "data": {"complete": day == archived_day},
+            }
+            response = self.client.get(f"/hotels/{self.prop.id}/occupancy-pacing", params={"start": self.day})
+        self.assertEqual(response.status_code, 200)
+        report = response.json()
+        self.assertTrue(report["fresh"])
+        self.assertEqual(len(report["points"]), 14)
+        self.assertEqual(report["points"][0], {"date": self.day, "occupancy": 0, "comparison": 71})
+        self.assertEqual(report["points"][1], {
+            "date": (start + timedelta(days=1)).isoformat(), "occupancy": None, "comparison": None,
+        })

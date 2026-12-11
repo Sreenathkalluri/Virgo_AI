@@ -4,17 +4,25 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import json
+import logging
+from hmac import compare_digest
 import re
-from time import sleep
+from threading import Lock
+from time import monotonic, sleep
+from weakref import WeakKeyDictionary
 from urllib.parse import urlsplit
 
 import httpx
 
 from mews import retry_delay
 from pms_config import PMSError
+from pms_capabilities import FinancialFact, IntegrationCapabilities
 
+
+logger = logging.getLogger(__name__)
 
 provider_requests = ContextVar('provider_requests', default=None)
+provider_fetch_results = ContextVar('provider_fetch_results', default=None)
 
 
 def identifier(value):
@@ -56,14 +64,98 @@ def money(value):
 
 
 class PMSAdapter(ABC):
+    capabilities: IntegrationCapabilities
+    incremental_resources: frozenset[str] = frozenset()
+    public_reservation_statuses = frozenset({
+        "confirmed", "canceled", "checked_in", "checked_out", "no_show", "not_confirmed", "unspecified",
+    })
+
+    @staticmethod
+    def room_stay_active(stay):
+        return not stay.get("canceled")
+
+    def stream_packets(self):
+        raise NotImplementedError
+
+    @staticmethod
+    def availability_source():
+        return "provider_availability"
+
+    @staticmethod
+    def availability_window_missing(error):
+        return str(error) == "provider_http_400"
+
+    def snapshot_coverage(self, entity):
+        return {}
+
+    @staticmethod
+    def reservation_class(row):
+        return row.get("reservation_class", "other")
+
+    @staticmethod
+    def financial_fact(entity, row):
+        return FinancialFact(bool(row.get("reportable", True)), bool(row.get("room_revenue")),
+                             row.get("negative_category"))
+
+    @staticmethod
+    def financial_basis(entity):
+        return "normalized_payments" if entity == "payments" else "normalized_revenue"
+
+    @classmethod
+    def cached_endpoint(cls, entity, tool, metadata):
+        return None
+
     def __init__(self, prop, http):
         self.prop = prop
         self.http = http
 
+    @staticmethod
+    def verify_webhook(prop, supplied_secret):
+        if not prop.webhook_env or not supplied_secret:
+            return False
+        try:
+            expected = prop.secret(prop.webhook_env)
+        except PMSError:
+            return False
+        return compare_digest(supplied_secret.encode(), expected.encode())
+
+    @staticmethod
+    def webhook_source(event):
+        raise NotImplementedError
+
+    @staticmethod
+    def webhook_observations(event, changes):
+        return []
+
+    @staticmethod
+    def webhook_changes(event):
+        raise NotImplementedError
+
     def request(self, method, url, **kwargs):
+        path = urlsplit(url).path
+        endpoint = f"{method} {path}"
         trace = provider_requests.get()
         if trace is not None:
-            trace.add(f"{method} {urlsplit(url).path}")
+            trace.add(endpoint)
+        results = provider_fetch_results.get()
+        succeeded = False
+        started = monotonic() if logger.isEnabledFor(logging.DEBUG) else None
+        try:
+            payload = self._request(method, url, **kwargs)
+            succeeded = payload.get("success") is not False
+            return payload
+        finally:
+            # Provider adapters send IDs and credentials in parameters or bodies.
+            if results is not None:
+                results.setdefault(endpoint, set()).add(succeeded)
+            if started is not None:
+                logger.debug("PMS API request finished", extra={
+                    "provider": self.prop.provider, "property_id": self.prop.id,
+                    "api_endpoint": endpoint, "duration_ms": round((monotonic() - started) * 1000),
+                    "api_succeeded": succeeded,
+                })
+
+    def _request(self, method, url, **kwargs):
         for attempt in range(4):
             self.before_request()
             delay = 2 ** attempt
@@ -71,7 +163,7 @@ class PMSAdapter(ABC):
                 with self.http.stream(method, url, follow_redirects=False, **kwargs) as response:
                     if response.status_code == 429:
                         self.on_rate_limit(response.headers.get("Retry-After"))
-                    if response.status_code in (408, 429, 500, 502, 503, 504):
+                    if response.status_code == 408 or response.status_code >= 500:
                         delay = retry_delay(response.headers.get("Retry-After"), delay)
                     elif not response.is_success:
                         raise PMSError("provider_http_" + str(response.status_code))
@@ -93,11 +185,25 @@ class PMSAdapter(ABC):
                 break
         raise PMSError("provider_retry_exhausted")
 
+    _rate_lock = Lock()
+    _retry_at = WeakKeyDictionary()
+
+    @classmethod
+    def retry_after(cls, http):
+        if http is None:
+            return 0
+        with cls._rate_lock:
+            return max(0, cls._retry_at.get(http, 0) - monotonic())
+
     def before_request(self):
-        pass
+        if self.retry_after(self.http):
+            raise PMSError("provider_rate_limited")
 
     def on_rate_limit(self, retry_after):
-        pass
+        deadline = monotonic() + max(1, retry_delay(retry_after, 60))
+        with self._rate_lock:
+            self._retry_at[self.http] = max(deadline, self._retry_at.get(self.http, 0))
+        raise PMSError("provider_rate_limited")
 
     @abstractmethod
     def validate_connection(self): ...

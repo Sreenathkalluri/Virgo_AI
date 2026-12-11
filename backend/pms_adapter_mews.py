@@ -1,41 +1,146 @@
 """Read-only Mews provider integration."""
 from datetime import datetime, time, timedelta, timezone
 from threading import Lock
-from time import monotonic, sleep
+from time import sleep
 from weakref import WeakKeyDictionary
 
-from mews import MewsClient, MewsError, ENDPOINTS, retry_delay
+from mews import MewsClient, MewsError
 from pms_adapter_base import PMSAdapter, identifier, money, timestamp
-from pms_config import PMSError
+from pms_config import ENTITIES, PMSError
+from pms_capabilities import FinancialFact, IntegrationCapabilities
+from websockets.asyncio.client import connect
+from pms_webhook import IgnoredWebhook, InvalidWebhook, WebhookChange
 
 
 class MewsAdapter(PMSAdapter):
+    capabilities = IntegrationCapabilities(
+        "Mews", "MEWS_ACCESS_TOKEN", ENTITIES,
+        reconcile_groups=((0, ("reservations",)), (30, ("financial_transactions", "payments", "guests")),
+                          (60, ("rooms", "services"))),
+        reconcile_env="PMS_MEWS_RECONCILE_SECONDS", reconcile_default=600, reconcile_minimum=60,
+        webhooks=True, stream_env="PMS_MEWS_WEBSOCKET", provider_availability=True,
+        queued_snapshots=True, bounded_stays=True, extended_reservation_cache=True,
+        incremental_until_expiry=True, retry_snapshot_pages=True,
+        atomic_incremental_resources=frozenset({"financial_transactions"}),
+    )
+
+    async def stream_packets(self):
+        import asyncio
+        import json
+        import logging
+
+        await asyncio.to_thread(self.validate_connection)
+        url, cookie = self.websocket()
+        logger = logging.getLogger("pms.websocket.protocol")
+        async with connect(url, additional_headers={"Cookie": cookie}, max_size=262144,
+                           proxy=None, logger=logger) as socket:
+            async for message in socket:
+                yield self.socket_changes(json.loads(message))
+
+    @staticmethod
+    def availability_source():
+        return "mews_service_availability"
+
+    @staticmethod
+    def availability_window_missing(error):
+        return str(error) == "provider_http_400" or str(error).startswith("mews_room_availability_")
+
+    def snapshot_coverage(self, entity):
+        coverage = {}
+        if entity in {"reservations", "guests", "payments", "financial_transactions"}:
+            coverage["coverage_from"] = self.prop.history_from.isoformat()
+        if entity == "reservations":
+            coverage["coverage_until"] = self.reservations_end().isoformat()
+        return coverage
+
+    incremental_resources = frozenset({"reservations", "guests", "payments", "financial_transactions"})
+
+    public_reservation_statuses = PMSAdapter.public_reservation_statuses | {
+        "Confirmed", "Started", "Processed", "Canceled", "Optional", "Inquired",
+    }
+
+    @staticmethod
+    def reservation_class(row):
+        status = row.get("status")
+        if status in {"Confirmed", "Started", "Processed"}:
+            return "booked"
+        if status in {"Canceled", "Optional", "Inquired"}:
+            return "excluded"
+        return "other"
+
+    @staticmethod
+    def financial_fact(entity, row):
+        reportable = row.get("accounting_state") in {"Open", "Closed"} and not row.get("canceled")
+        category = (row.get("category") or "Unclassified") if entity == "financial_transactions" else None
+        return FinancialFact(reportable, row.get("category") == "SpaceOrder", category)
+
+    @staticmethod
+    def financial_basis(entity):
+        return "signed_charged_payments" if entity == "payments" else "consumed_net_order_items"
+
+    @classmethod
+    def cached_endpoint(cls, entity, tool, metadata):
+        if metadata.get("source") == "mews_service_availability":
+            return "POST /api/connector/v1/services/getAvailability/2024-01-22"
+        return f"POST /api/connector/v1/{cls.endpoints[entity][0]}"
+
+    @staticmethod
+    def webhook_source(packet):
+        if not isinstance(packet, dict) or not isinstance(packet.get("Events"), list):
+            raise InvalidWebhook("Invalid event.")
+        return packet.get("EnterpriseId")
+
+    @staticmethod
+    def socket_changes(packet) -> list[WebhookChange]:
+        if not isinstance(packet, dict) or not isinstance(packet.get("Events", []), list):
+            raise PMSError("invalid_socket_event")
+        changes = set()
+        for event in packet.get("Events", []):
+            entity = {"Reservation": "reservations", "Resource": "rooms"}.get(event.get("Type"))
+            if entity:
+                record_id = identifier(event.get("Id"))
+                event_id = identifier(event["EventId"]) if event.get("EventId") else ""
+                changes.add((entity, record_id, event_id))
+        return [WebhookChange(entity, record_id, event_id or None) for entity, record_id, event_id in sorted(changes)]
+
+    _webhook_resources = {
+        "ServiceOrderUpdated": "reservations", "ResourceUpdated": "rooms",
+        "ResourceDeleted": "rooms", "CustomerAdded": "guests",
+        "CustomerUpdated": "guests", "PaymentUpdated": "payments",
+    }
+
+    @classmethod
+    def webhook_observations(cls, packet, changes):
+        return [IgnoredWebhook.from_type("unknown", event.get("Discriminator"))
+                for event in packet["Events"] if event.get("Discriminator") not in cls._webhook_resources]
+
+    @classmethod
+    def webhook_changes(cls, packet) -> list[WebhookChange]:
+        changes = {}
+        try:
+            for event in packet["Events"]:
+                entity = cls._webhook_resources.get(event.get("Discriminator"))
+                if entity:
+                    event_id = identifier(event["EventId"]) if event.get("EventId") else ""
+                    key = entity, identifier(event["Value"]["Id"]), event_id
+                    changes[key] = changes.get(key, False) or event["Discriminator"] == "ResourceDeleted"
+        except (PMSError, KeyError, TypeError, AttributeError):
+            raise InvalidWebhook("Invalid event identifier.") from None
+        return [WebhookChange(entity, record_id, event_id or None, deletion_hint=deletion,
+                              event_type="record.deleted" if deletion else "record.refresh")
+                for (entity, record_id, event_id), deletion in sorted(changes.items())]
+
     _rate_lock = Lock()
     _retry_at = WeakKeyDictionary()
     retry_rate_limited_pages = False
 
-    @classmethod
-    def retry_after(cls, http):
-        with cls._rate_lock:
-            return max(0, cls._retry_at.get(http, 0) - monotonic())
-
-    def before_request(self):
-        if self.retry_after(self.http):
-            raise PMSError("provider_rate_limited")
-
-    def on_rate_limit(self, retry_after):
-        deadline = monotonic() + max(1, retry_delay(retry_after, 60))
-        with self._rate_lock:
-            self._retry_at[self.http] = max(deadline, self._retry_at.get(self.http, 0))
-        raise PMSError("provider_rate_limited")
-
     endpoints = {
-        "reservations": ("reservations/getAll/2023-06-06", "ReservationIds"),
-        "guests": ("customers/getAll", "CustomerIds"),
-        "rooms": ("resources/getAll", "ResourceIds"),
-        "payments": ("payments/getAll", "PaymentIds"),
-        "services": ("services/getAll", "ServiceIds"),
-        "financial_transactions": ("orderItems/getAll", "OrderItemIds"),
+        "reservations": ("reservations/getAll/2023-06-06", "Reservations", "ReservationIds"),
+        "guests": ("customers/getAll", "Customers", "CustomerIds"),
+        "rooms": ("resources/getAll", "Resources", "ResourceIds"),
+        "payments": ("payments/getAll", "Payments", "PaymentIds"),
+        "services": ("services/getAll", "Services", "ServiceIds"),
+        "financial_transactions": ("orderItems/getAll", "OrderItems", "OrderItemIds"),
     }
 
     def __init__(self, prop, http):
@@ -87,10 +192,9 @@ class MewsAdapter(PMSAdapter):
         return self._bookable_services
 
     def pages(self, entity, parameters):
-        endpoint, _ = self.endpoints[entity]
+        endpoint, field, _ = self.endpoints[entity]
         if entity == "guests":
             parameters = {**parameters, "Extent": {"Customers": True, "Addresses": False}}
-        field = ENDPOINTS[endpoint][1]
         seen = set()
         cursor = None
         page_size = 1000
@@ -161,6 +265,9 @@ class MewsAdapter(PMSAdapter):
             raise PMSError("pagination_limit")
         return {service: (services[service], category_ids) for service, category_ids in categories.items()}
 
+    def room_type_count(self):
+        return len({category for _, ids in self.accommodation_services().values() for category in ids})
+
     def room_availability_totals(self, start, end):
         """Read provider-calculated accommodation availability for local hotel nights."""
         categories = self.accommodation_services(self.prop.room_availability_service_id)
@@ -202,7 +309,13 @@ class MewsAdapter(PMSAdapter):
 
     def room_availability(self, start, end):
         scope_label, totals = self.room_availability_totals(start, end)
-        return self._availability_report(scope_label, totals)
+        report = self._availability_report(scope_label, totals)
+        if len(totals) > 1:
+            report["by_night"] = {
+                (start + timedelta(days=offset)).isoformat(): round(100 * booked / usable, 2) if usable else None
+                for offset, (booked, usable, _) in enumerate(totals)
+            }
+        return report
 
     def room_availability_days(self, start, end):
         scope_label, totals = self.room_availability_totals(start, end)
@@ -222,7 +335,8 @@ class MewsAdapter(PMSAdapter):
         }
 
     def reservations_end(self):
-        return datetime.now(self.prop.timezone).date() + timedelta(days=self.prop.reservation_future_days)
+        # Keep the requested horizon covered over multiple property midnights.
+        return datetime.now(self.prop.timezone).date() + timedelta(days=self.prop.reservation_future_days + 3)
 
     def fetch_initial_data(self, entity):
         if entity not in {"reservations", "guests", "payments", "financial_transactions"}:
@@ -238,6 +352,8 @@ class MewsAdapter(PMSAdapter):
             params["ServiceIds"] = list(self.reservation_service_ids())
         elif entity == "financial_transactions":
             field = "ConsumedUtc"
+            end = datetime.combine(end.astimezone(self.prop.timezone).date() + timedelta(days=1),
+                                   time.min, self.prop.timezone)
         elif entity == "payments":
             field = "ChargedUtc"
         while start < end:
@@ -257,9 +373,18 @@ class MewsAdapter(PMSAdapter):
                 "StartUtc": start.isoformat(), "EndUtc": stop.isoformat(),
             }})
             start = stop
+        if entity == "financial_transactions":
+            # An order item can enter today's reporting window without being updated.
+            day = end.astimezone(self.prop.timezone).date()
+            midnight = datetime.combine(day, time.min, self.prop.timezone)
+            next_midnight = datetime.combine(day + timedelta(days=1), time.min, self.prop.timezone)
+            yield from self.pages(entity, {"ConsumedUtc": {
+                "StartUtc": midnight.astimezone(timezone.utc).isoformat(),
+                "EndUtc": next_midnight.astimezone(timezone.utc).isoformat(),
+            }})
 
     def fetch_record(self, entity, record_id):
-        _, id_field = self.endpoints[entity]
+        _, _, id_field = self.endpoints[entity]
         args = {id_field: [record_id]}
         if entity == "reservations":
             args["ServiceIds"] = list(self.reservation_service_ids())

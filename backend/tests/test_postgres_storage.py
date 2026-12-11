@@ -7,7 +7,7 @@ from api_dependencies import connect
 from embeddings import DIMENSIONS, EmbeddingResult
 from knowledge import property_prefix, publish_knowledge, search_knowledge
 from postgres_fixture import PostgresTestCase
-from postgres_store import StorageConflict
+from postgres_errors import LeaseBusy, StorageConflict
 
 
 class PostgresStorageTests(PostgresTestCase):
@@ -32,7 +32,7 @@ class PostgresStorageTests(PostgresTestCase):
         self.store.set_fields(key, "@revision", "previous")
         self.store.set_fields(stage, mapping={"@revision": "new", "a": "entry"})
         with self.store.lock(lock, timeout=10, blocking=False) as owner:
-            with self.assertRaises(StorageConflict):
+            with self.assertRaises(LeaseBusy):
                 with self.store.lock(lock, timeout=10, blocking=False):
                     self.fail("second writer acquired the lease")
             with self.store.batch() as batch:

@@ -1,17 +1,46 @@
 """Reservation, occupancy, and financial calculations from cached PMS records."""
 import hashlib
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
+from pms_adapters import adapter_type, capabilities
 from pms_config import PMSError
+from pms_metrics import money_per_night
 
 
 class PMSReports:
+    def find_booked_night(self, through):
+        """Find a verifiable occupied night from the cached Cloudbeds stays."""
+        if not self.prop.room_ids:
+            raise PMSError("physical_room_inventory_not_configured")
+        meta, pages = self.cache.scan(self.prop, "reservations", allow_stale=True, cached_only=True)
+        source = adapter_type(self.prop.provider)
+        classify = source.reservation_class
+        candidates = set()
+        for page in pages:
+            for row in page:
+                if classify(row) != "booked":
+                    continue
+                for stay in row.get("room_stays") or ():
+                    if (not source.room_stay_active(stay) or stay.get("room_id") not in self.prop.room_ids
+                            or not stay.get("start") or not stay.get("end")):
+                        continue
+                    start, end = date.fromisoformat(stay["start"]), date.fromisoformat(stay["end"])
+                    latest = min(through, end - timedelta(days=1))
+                    if start <= latest and latest.isoformat() >= meta.get("coverage_from", ""):
+                        candidates.add(latest)
+        for day in sorted(candidates, reverse=True):
+            result = self.execute("get_occupancy", {"start": day.isoformat(),
+                                                   "end": (day + timedelta(days=1)).isoformat()})
+            if (result.get("booked_occupancy_percent") or 0) > 0:
+                return day
+        return None
+
     def reservations(self, name, query):
         occupancy = name in {"get_occupancy", "get_room_availability"}
-        if occupancy and self.prop.provider == "mews" and not self.prop.room_ids:
+        if occupancy and capabilities(self.prop.provider).provider_availability and not self.prop.room_ids:
             return self.cache.mews_room_availability(self.prop, query.start, query.end, allow_stale=self.allow_stale,
                                                      cached_only=self.cached_only)
         if occupancy and not self.prop.room_ids:
@@ -26,13 +55,14 @@ class PMSReports:
         booking_activity = name == "get_booking_activity"
         daily_bookings = booking_activity and (query.end - query.start).days == 1
         daily_occupancy = occupancy and (query.end - query.start).days == 1
+        nightly_occupancy = occupancy and self.dashboard and not daily_occupancy
         summary_id = start if daily_summary else f"{start}:bookings" if daily_bookings else None
         if daily_occupancy:
             rooms = "\0".join(sorted(self.prop.room_ids)).encode()
             scope = hashlib.sha256(rooms).hexdigest()[:24]
             summary_id = f"{start}:occupancy:{scope}"
         meta, pages = self.covered("reservations", query,
-                                   include_revision=daily_summary or dashboard_movements or daily_bookings or daily_occupancy,
+                                   include_revision=daily_summary or dashboard_movements or daily_bookings or daily_occupancy or nightly_occupancy,
                                    summary_day=summary_id)
         revision = meta.pop("_revision", None)
         saved = meta.pop("_daily_summary", None)
@@ -55,6 +85,9 @@ class PMSReports:
                 if self.warm_daily and saved_current is None:
                     self.cache.save_daily_query_summary(key, summary_id, revision, totals)
                 return {**totals, "data": meta}
+        nightly_key = (key, revision, start, end, "nightly_occupancy") if key and nightly_occupancy else None
+        if nightly_key is not None and (totals := self.cache.query_summary(nightly_key)) is not None:
+            return {**totals, "data": meta}
         movement_key = (key, revision, start, end) if key and (daily_movement or dashboard_movements) else None
         cached = self.cache.query_summary(movement_key) if movement_key is not None else None
         if key and daily_summary and (cached is None or "count" not in cached):
@@ -74,10 +107,8 @@ class PMSReports:
                 return {"count": count, "by_date": {start: count} if count else {}, "data": meta}
             if "count" in cached:
                 return {**cached, "data": meta}
-        canceled = {"Canceled", "Optional", "Inquired"} if self.prop.provider == "mews" else {
-            "canceled", "no_show", "not_confirmed"}
-        booked = {"Confirmed", "Started", "Processed"} if self.prop.provider == "mews" else {
-            "confirmed", "checked_in", "checked_out"}
+        source = adapter_type(self.prop.provider)
+        classify = source.reservation_class
         count = 0
         sample = []
         days = Counter()
@@ -105,12 +136,13 @@ class PMSReports:
                     raise PMSError("reservation_dates_or_status_missing")
                 if status is not None and row_status != status:
                     continue
-                if collect_movements and row_status not in canceled:
+                classification = classify(row)
+                if collect_movements and classification != "excluded":
                     arrivals += start <= row_start < end
                     departures += start <= row_end < end
                 if field:
                     day = row_start if field == "start" else row_end
-                    if not start <= day < end or row_status in canceled:
+                    if not start <= day < end or classification == "excluded":
                         continue
                     days[day] += 1
                 elif not (row_start < end and row_end > start):
@@ -118,18 +150,18 @@ class PMSReports:
                 count += 1
                 if name == "get_reservations":
                     statuses[row_status] += 1
-                    if row_status in booked:
+                    if classification == "booked":
                         stay_nights += max(0, (date.fromisoformat(row_end) - date.fromisoformat(row_start)).days)
                         booked_stays += 1
                     if not self.dashboard and len(sample) < 10:
                         sample.append({"start": row_start, "end": row_end, "status": row_status})
-                if not occupancy or row_status not in booked:
+                if not occupancy or classification != "booked":
                     continue
                 stays = row.get("room_stays")
                 if not stays:
                     raise PMSError("booked_reservation_room_assignment_incomplete")
                 for stay in stays:
-                    if stay.get("status") == "cancelled":
+                    if not source.room_stay_active(stay):
                         continue
                     room = stay["room_id"]
                     if not stay["start"] or not stay["end"]:
@@ -148,6 +180,13 @@ class PMSReports:
             totals = {"rooms": room_count, "booked_room_nights": booked_nights,
                       "unbooked_room_nights": room_nights - booked_nights,
                       "booked_occupancy_percent": round(100 * booked_nights / room_nights, 2)}
+            if nightly_occupancy:
+                totals["by_night"] = {
+                    day.isoformat(): round(100 * len(occupied.get(day, ())) / room_count, 2)
+                    for day in (query.start + timedelta(days=offset) for offset in range((query.end - query.start).days))
+                }
+                if nightly_key is not None:
+                    self.cache.query_summary(nightly_key, totals)
             if occupancy_key is not None:
                 self.cache.query_summary(occupancy_key, totals)
                 if self.warm_daily:
@@ -205,16 +244,21 @@ class PMSReports:
                 if self.warm_daily and saved_current is None:
                     self.cache.save_daily_query_summary(key, start, revision, cached)
                 return {**cached, "data": meta}
+        source = adapter_type(self.prop.provider)
+        report_fact = source.financial_fact
         totals = Counter()
         room_totals = Counter()
         daily_totals = {}
+        positive_totals = Counter()
+        negative_totals = Counter()
+        positive_counts = Counter()
+        negative_counts = Counter()
+        negative_categories = defaultdict(Counter)
         count = 0
         for page in pages:
             for row in page:
-                if self.prop.provider == "mews":
-                    if row.get("accounting_state") not in {"Open", "Closed"} or row.get("canceled"):
-                        continue
-                elif not payments and row.get("category") != "REVENUE":
+                fact = report_fact(entity, row)
+                if not fact.reportable:
                     continue
                 day = row.get("day")
                 if not day:
@@ -224,28 +268,61 @@ class PMSReports:
                 currency, amount = row.get("currency"), row.get("amount")
                 if not isinstance(currency, str) or not re.fullmatch(r"[A-Z]{3}", currency) or amount is None:
                     raise PMSError("financial_currency_or_amount_missing")
-                totals[currency] += Decimal(amount)
-                daily_totals.setdefault(day, Counter())[currency] += Decimal(amount)
-                is_room_revenue = (row.get("category") == "SpaceOrder" if self.prop.provider == "mews"
-                                   else row.get("account_category") == "ROOM_REVENUE"
-                                   or row.get("external_relation_kind") == "ROOM_REVENUE")
-                if not payments and is_room_revenue:
-                    room_totals[currency] += Decimal(amount)
+                amount = Decimal(amount)
+                totals[currency] += amount
+                daily_totals.setdefault(day, Counter())[currency] += amount
+                if amount > 0:
+                    positive_totals[currency] += amount
+                    positive_counts[currency] += 1
+                elif amount < 0:
+                    negative_totals[currency] += amount
+                    negative_counts[currency] += 1
+                    if (negative_category := fact.negative_category) is not None:
+                        if not isinstance(negative_category, str) or not re.fullmatch(
+                                r"[A-Za-z][A-Za-z0-9_-]{0,63}", negative_category):
+                            negative_category = "Unclassified"
+                        negative_categories[currency][negative_category] += amount
+                if not payments and fact.room_revenue:
+                    room_totals[currency] += amount
                 count += 1
-        basis = ("signed_charged_payments" if payments else "consumed_net_order_items") if self.prop.provider == "mews" else (
-            "signed_posted_payment_transactions_by_service_date" if payments else "posted_revenue_accounts_by_service_date")
+        basis = source.financial_basis(entity)
         result = {"basis": basis, "count": count, "totals": {k: str(v) for k, v in totals.items()}, "data": meta}
-        if (query.end - query.start).days <= 31:
+        result["entry_activity"] = {
+            currency: {
+                "positive_total": str(positive_totals[currency]),
+                "positive_count": positive_counts[currency],
+                "negative_total": str(negative_totals[currency]),
+                "negative_count": negative_counts[currency],
+                "negative_categories": {
+                    category: str(amount) for category, amount in
+                    sorted(negative_categories.get(currency, {}).items(), key=lambda item: (item[1], item[0]))[:3]
+                },
+            }
+            for currency in totals
+        }
+        if not payments and meta.get("fresh") and meta.get("complete"):
+            # A fully covered day without matching items contributes zero to the range.
+            result["by_date"] = {
+                day: {currency: str(daily_totals.get(day, {}).get(currency, Decimal("0.00")))
+                      for currency in sorted(totals)}
+                for day in ((query.start + timedelta(days=offset)).isoformat()
+                            for offset in range((query.end - query.start).days))
+            }
+        elif not payments or (query.end - query.start).days <= 31:
             result["by_date"] = {day: {currency: str(amount) for currency, amount in amounts.items()}
                                  for day, amounts in sorted(daily_totals.items())}
+        if room_totals:
+            result["room_revenue"] = {k: str(v) for k, v in room_totals.items()}
         if room_totals and not self.dashboard:
             occupancy = self.execute("get_occupancy", query.model_dump()) if self.prop.room_ids else None
-            result["room_revenue"] = {k: str(v) for k, v in room_totals.items()}
             if occupancy and "rooms" in occupancy:
                 booked = occupancy["booked_room_nights"]
                 available = occupancy["rooms"] * (query.end - query.start).days
-                result["booked_adr"] = {k: str(round(v / booked, 2)) for k, v in room_totals.items()} if booked else {}
-                result["revenue_per_configured_room_night"] = {k: str(round(v / available, 2)) for k, v in room_totals.items()}
+                result["booked_adr"] = money_per_night(room_totals, booked)
+                result["revenue_per_configured_room_night"] = money_per_night(room_totals, available)
+                if meta.get("complete") and occupancy["data"].get("complete"):
+                    result["adr"] = money_per_night(room_totals, booked)
+                    result["revpar"] = money_per_night(room_totals, occupancy.get("usable_room_nights") or 0)
                 result["occupancy_data"] = occupancy["data"]
             elif occupancy:
                 result["occupancy_data"] = occupancy

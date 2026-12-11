@@ -6,6 +6,12 @@ param frontendOrigin string
 param appSecrets object
 param registryServer string = ''
 param registryName string = ''
+@description('Optional namespace for draining events sent by an earlier deployment.')
+param legacyServiceBusNamespace string = ''
+param apiCpu string = '0.5'
+param workerCpu string = '0.5'
+param apiMemory string = '1Gi'
+param workerMemory string = '1Gi'
 
 resource environment 'Microsoft.App/managedEnvironments@2024-03-01' existing = {
   name: '${prefix}-env'
@@ -56,14 +62,20 @@ resource apps 'Microsoft.App/containerApps@2024-03-01' = [for (role, i) in ['api
         command: role == 'worker' ? ['python', '-m', 'pms_worker'] : null
         env: concat(secretEnvironment, [
           { name: 'AZURE_CLIENT_ID', value: identity[i].properties.clientId }
-          { name: 'PMS_SERVICE_BUS_NAMESPACE', value: '${prefix}-bus.servicebus.windows.net' }
           { name: 'PMS_BACKGROUND_WORKER', value: role == 'worker' ? '1' : '0' }
           { name: 'PMS_BACKGROUND_READS', value: '1' }
           { name: 'PMS_MEWS_WEBSOCKET', value: '0' }
           { name: 'FRONTEND_ORIGIN', value: frontendOrigin }
+          { name: 'APP_ENV', value: 'production' }
+          { name: 'API_ALLOWED_HOSTS', value: '${prefix}-api.${environment.properties.defaultDomain}' }
           { name: 'COOKIE_SECURE', value: 'true' }
-        ])
-        resources: { cpu: json('0.5'), memory: '1Gi' }
+        ], role == 'worker' && !empty(legacyServiceBusNamespace) ? [
+          { name: 'PMS_SERVICE_BUS_NAMESPACE', value: legacyServiceBusNamespace }
+        ] : [])
+        resources: {
+          cpu: json(role == 'api' ? apiCpu : workerCpu)
+          memory: role == 'api' ? apiMemory : workerMemory
+        }
       }]
     }
   }

@@ -4,13 +4,17 @@ import { createConnection } from 'node:net';
 import { resolve } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { createServer } from 'vite';
+import { createServer, loadEnv } from 'vite';
 
 const backend = fileURLToPath(new URL('../../backend/', import.meta.url));
 const windows = process.platform === 'win32';
 const python = resolve(backend, windows ? 'venv/Scripts/python.exe' : 'venv/bin/python');
 const apiHost = '127.0.0.1';
-const apiPort = 8000;
+const frontend = fileURLToPath(new URL('../', import.meta.url));
+const apiPort = Number(loadEnv('development', frontend, 'VIRGO_DEV_API_').VIRGO_DEV_API_PORT ?? 8000);
+if (!Number.isInteger(apiPort) || apiPort < 1 || apiPort > 65535) {
+  throw new Error('VIRGO_DEV_API_PORT must be a valid local port.');
+}
 const shutdown = new AbortController();
 let ownedApi;
 let vite;
@@ -62,7 +66,7 @@ async function waitForApi() {
     }
     await wait(500, undefined, { signal: shutdown.signal });
   }
-  throw new Error('The local API did not become ready on port 8000. Check the FastAPI output above.');
+  throw new Error(`The local API did not become ready on port ${apiPort}. Check the FastAPI output above.`);
 }
 
 async function superviseApi() {

@@ -2,7 +2,7 @@
 from time import monotonic, sleep
 from uuid import uuid4
 
-from postgres_errors import StorageConflict
+from postgres_errors import LeaseBusy, StorageConflict
 
 
 class Lease:
@@ -19,7 +19,7 @@ class Lease:
             if self.store.set(self.name, self.token, ttl_seconds=self.timeout, only_if_absent=True):
                 return self
             if monotonic() >= deadline:
-                raise StorageConflict()
+                raise LeaseBusy()
             sleep(min(0.05, max(0, deadline - monotonic())))
 
     def owned(self):

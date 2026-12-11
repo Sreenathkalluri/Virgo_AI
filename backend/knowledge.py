@@ -3,7 +3,10 @@ import hashlib
 import json
 import logging
 import os
+from collections import OrderedDict
 from pathlib import Path
+from threading import Lock
+from time import monotonic
 
 import psycopg
 
@@ -11,7 +14,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from api_dependencies import connect
-from embeddings import BATCH_SIZE, OpenAIEmbeddings
+from embeddings import BATCH_SIZE, MODEL, OpenAIEmbeddings
 from pms_privacy import redact
 from text_splitting import split_record_text
 
@@ -19,6 +22,10 @@ TOOL_NAME = "search_hotel_knowledge"
 BOOKING_TOOL_NAME = "search_similar_bookings"
 TOP_K = 5
 logger = logging.getLogger(__name__)
+QUERY_VECTOR_TTL = 300
+QUERY_VECTOR_LIMIT = 128
+query_vectors = OrderedDict()
+query_vectors_lock = Lock()
 
 
 class KnowledgeQuery(BaseModel):
@@ -41,7 +48,10 @@ BOOKING_TOOL = {"type": "function", "function": {
 
 
 def property_prefix(prop, corpus="knowledge"):
-    identity = json.dumps([prop.id, prop.provider, prop.source_id])
+    identity_parts = [prop.id, prop.provider, prop.source_id]
+    if MODEL != "text-embedding-3-small":
+        identity_parts.append(MODEL)
+    identity = json.dumps(identity_parts)
     return f"hotel-{corpus}-v1-" + hashlib.sha256(identity.encode()).hexdigest()
 
 
@@ -92,7 +102,46 @@ def publish_knowledge(prop, documents, *, corpus="knowledge"):
     return len(chunks)
 
 
-def search_knowledge(prop, arguments, *, corpus="knowledge"):
+def query_vector(scope, query, timeout):
+    clean_query = redact(query)
+    if timeout is None:
+        return json.dumps(OpenAIEmbeddings().encode(clean_query).tolist())
+    identity = json.dumps([scope, MODEL, os.getenv("EMBEDDING_BASE_URL"), clean_query])
+    key = hashlib.sha256(identity.encode()).digest()
+    with query_vectors_lock:
+        cached = query_vectors.pop(key, None)
+        if cached and cached[0] > monotonic():
+            query_vectors[key] = cached
+            return cached[1]
+    vector = json.dumps(OpenAIEmbeddings().encode(clean_query, timeout=timeout).tolist())
+    with query_vectors_lock:
+        query_vectors[key] = (monotonic() + QUERY_VECTOR_TTL, vector)
+        while len(query_vectors) > QUERY_VECTOR_LIMIT:
+            query_vectors.popitem(last=False)
+    return vector
+
+
+def text_search_knowledge(scope, query):
+    """Search indexed text within the same property and corpus when vectors are unavailable."""
+    with knowledge_connection() as connection:
+        rows = connection.execute("""
+            WITH terms AS (
+                SELECT to_tsquery('simple', string_agg(quote_literal(term), ' | ')) AS needle
+                FROM unnest(tsvector_to_array(to_tsvector('english', %s))) AS term
+                WHERE term NOT IN ('hotel', 'properti', 'polici', 'show', 'find')
+            )
+            SELECT d.source AS document, d.content AS text
+            FROM hotel_knowledge_chunks d JOIN hotel_knowledge_corpora c USING (scope)
+            CROSS JOIN terms
+            WHERE d.scope = %s AND c.expires_at > statement_timestamp()
+              AND to_tsvector('english', d.content) @@ terms.needle
+            ORDER BY ts_rank(to_tsvector('english', d.content), terms.needle) DESC, d.position
+            LIMIT %s
+        """, (redact(query), scope, TOP_K)).fetchall()
+    return {"data": {"available": True, "matches": len(rows), "retrieval": "indexed_text"}, "excerpts": rows}
+
+
+def search_knowledge(prop, arguments, *, corpus="knowledge", embedding_timeout=None):
     try:
         query = KnowledgeQuery.model_validate(arguments).query
     except ValidationError:
@@ -105,7 +154,7 @@ def search_knowledge(prop, arguments, *, corpus="knowledge"):
             """, (scope,)).fetchone()
         if not exists:
             return {"error": "knowledge_not_indexed"}
-        vector = json.dumps(OpenAIEmbeddings().encode(redact(query)).tolist())
+        vector = query_vector(scope, query, embedding_timeout)
         with knowledge_connection() as connection:
             connection.execute("SET LOCAL hnsw.iterative_scan = strict_order")
             rows = connection.execute("""
@@ -127,8 +176,13 @@ def search_knowledge(prop, arguments, *, corpus="knowledge"):
                     ORDER BY (d.embedding <=> %s::vector) + 0, d.position
                     LIMIT %s
                 """, (scope, vector, TOP_K)).fetchall()
-    except HTTPException:
-        return {"error": "knowledge_embeddings_unavailable"}
+    except (HTTPException, psycopg.errors.UndefinedFunction, psycopg.errors.UndefinedFile,
+            psycopg.errors.FeatureNotSupported):
+        try:
+            return text_search_knowledge(scope, query)
+        except psycopg.Error as exc:
+            logger.warning("Hotel text retrieval failed (%s)", type(exc).__name__)
+            return {"error": "knowledge_unavailable"}
     except psycopg.errors.UndefinedTable:
         return {"error": "knowledge_not_indexed"}
     except psycopg.Error as exc:

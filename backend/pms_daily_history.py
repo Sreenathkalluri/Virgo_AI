@@ -5,15 +5,16 @@ from datetime import timedelta
 
 from psycopg.types.json import Jsonb
 
+from pms_adapters import adapter_type
 from pms_cache_common import encode, now
 from pms_config import PMSError
 
 HISTORICAL_FIELDS = {
     "get_reservations": ("count", "by_status", "movements", "average_scheduled_stay_nights"),
     "get_booking_activity": ("count", "by_date", "by_status"),
-    "get_occupancy": ("rooms", "booked_room_nights", "unbooked_room_nights", "booked_occupancy_percent",
+    "get_occupancy": ("rooms", "booked_room_nights", "unbooked_room_nights", "usable_room_nights", "booked_occupancy_percent",
                       "basis", "scope_label"),
-    "calculate_revenue": ("basis", "count", "totals", "by_date"),
+    "calculate_revenue": ("basis", "count", "totals", "by_date", "room_revenue"),
     "get_payment_summary": ("basis", "count", "totals", "by_date"),
 }
 CURRENT_FIELDS = {
@@ -23,10 +24,6 @@ CURRENT_FIELDS = {
                                  "guests_on_checked_in_reservations", "past_checkout_reservations"),
     "get_cloudbeds_dashboard": ("metrics",),
 }
-KNOWN_STATUSES = frozenset({
-    "not_confirmed", "confirmed", "canceled", "checked_in", "checked_out", "no_show",
-    "Confirmed", "Started", "Processed", "Canceled", "Optional", "Inquired", "unspecified",
-})
 MOVEMENTS = {"get_arrivals": "arrivals", "get_departures": "departures"}
 
 
@@ -45,7 +42,7 @@ def property_scope(prop):
     return hashlib.sha256(encode([prop.id, prop.provider, prop.source_id, str(prop.timezone)]).encode()).hexdigest()
 
 
-def collect(result, tool):
+def collect(result, tool, public_statuses):
     status = result.get("data") or result.get("status") or {}
     if not status.get("fresh") or not status.get("available"):
         return None
@@ -54,11 +51,11 @@ def collect(result, tool):
     fields = (HISTORICAL_FIELDS | CURRENT_FIELDS)[tool]
     payload = {name: result[name] for name in fields if name in result}
     if "by_status" in payload:
-        public_statuses = {}
+        public_counts = {}
         for name, count in payload["by_status"].items():
-            label = name if name in KNOWN_STATUSES else "unspecified"
-            public_statuses[label] = public_statuses.get(label, 0) + count
-        payload["by_status"] = public_statuses
+            label = name if name in public_statuses else "unspecified"
+            public_counts[label] = public_counts.get(label, 0) + count
+        payload["by_status"] = public_counts
     if tool == "get_occupancy" and "booked_occupancy_percent" not in payload:
         return None
     if payload:
@@ -69,8 +66,9 @@ def collect(result, tool):
 
 
 def save_history(store, prop, day, observed_at, results):
+    public_statuses = adapter_type(prop.provider).public_reservation_statuses
     rows = [(property_scope(prop), day, tool, Jsonb(payload), observed_at)
-            for tool, result in results.items() if (payload := collect(result, tool)) is not None]
+            for tool, result in results.items() if (payload := collect(result, tool, public_statuses)) is not None]
     if not rows:
         return
     store.ensure_schema()

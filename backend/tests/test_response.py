@@ -1,4 +1,4 @@
-import unittest
+﻿import unittest
 from types import SimpleNamespace
 from datetime import timezone
 from unittest.mock import patch
@@ -53,16 +53,20 @@ class ResponseTests(unittest.TestCase):
     def test_chat_displays_executed_tools_and_safe_pms_endpoints(self, execute, run):
         import httpx
         from pms_adapters import MewsAdapter
+        from pms_config import PMSError
 
         def query(name, arguments):
             if name == "get_occupancy":
                 with httpx.Client(transport=httpx.MockTransport(
-                    lambda _: httpx.Response(200, json={}),
+                    lambda request: httpx.Response(403) if request.url.path.endswith("/getAll") else
+                    httpx.Response(200, json={}),
                 )) as http:
                     adapter = object.__new__(MewsAdapter)
                     adapter.http = http
                     adapter.request("POST", "https://api.mews-demo.com/api/connector/v1/services/getAvailability/2024-01-22?private=secret",
                                     json={"AccessToken": "secret"})
+                    with self.assertRaises(PMSError):
+                        adapter.request("POST", "https://api.mews-demo.com/api/connector/v1/resources/getAll")
             return {"data": {"fresh": True}}
 
         def conversation(*args, tool_executor, **kwargs):
@@ -82,9 +86,14 @@ class ResponseTests(unittest.TestCase):
             {"tool": "get_arrivals", "provider": "mews", "access": "cache",
              "endpoints": ["POST /api/connector/v1/reservations/getAll/2023-06-06"], "movement": None},
             {"tool": "get_occupancy", "provider": "mews", "access": "request",
-             "endpoints": ["POST /api/connector/v1/services/getAvailability/2024-01-22"], "movement": None},
+             "endpoints": ["POST /api/connector/v1/resources/getAll",
+                           "POST /api/connector/v1/services/getAvailability/2024-01-22"], "movement": None},
         ])
         self.assertNotIn("secret", response.text)
+        answer = response.json()["answer"]
+        self.assertIn("`POST /api/connector/v1/services/getAvailability/2024-01-22` — Fetched", answer)
+        self.assertIn("~~`POST /api/connector/v1/resources/getAll`~~ — Failed to fetch", answer)
+        self.assertIn("`POST /api/connector/v1/reservations/getAll/2023-06-06` — Saved data", answer)
 
     @patch("orchestrator.run_chat")
     @patch("pms_queries.PMSQueries.execute")
@@ -107,7 +116,10 @@ class ResponseTests(unittest.TestCase):
         self.assertEqual(
             response.json()["answer"],
             "Scheduled arrivals for 2026-11-23: **59 reservations**.\n\n"
-            "This counts reservations scheduled to check in that day.",
+            "This counts reservations scheduled to check in that day.\n\n"
+            "**Sources:** Mews PMS. **Period:** 2026-11-23.\n\n"
+            "## PMS API checks\n\n"
+            "- `POST /api/connector/v1/reservations/getAll/2023-06-06` — Saved data",
         )
         self.assertEqual(response.json()["tool_calls"][0]["movement"]["count"], 59)
         self.assertEqual(response.json()["tool_calls"][0]["movement"]["start"], "2026-11-23")

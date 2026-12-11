@@ -1,16 +1,32 @@
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
+from uuid import uuid4
+from fastapi import HTTPException
 
 from embeddings import DIMENSIONS, EmbeddingResult
 from index_knowledge import booking_profiles
-from knowledge import TOP_K, property_prefix, publish_knowledge, search_knowledge
+from knowledge import TOP_K, property_prefix, publish_knowledge, query_vector, search_knowledge
 
 
 class KnowledgeTests(TestCase):
     def setUp(self):
         self.prop = SimpleNamespace(id="hotel-a", provider="mews", source_id="source-a")
         self.other = SimpleNamespace(id="hotel-b", provider="mews", source_id="source-b")
+
+    @patch("knowledge.query_vector", side_effect=HTTPException(502))
+    @patch("knowledge.knowledge_connection")
+    def test_embedding_failure_uses_property_scoped_indexed_text(self, connect, vector):
+        connection = connect.return_value.__enter__.return_value
+        connection.execute.return_value.fetchone.return_value = {"exists": 1}
+        connection.execute.return_value.fetchall.return_value = [
+            {"document": "parking.md", "text": "Guest parking closes at midnight."},
+        ]
+        result = search_knowledge(self.prop, {"query": "When does guest parking close?"})
+        self.assertEqual(result["data"]["retrieval"], "indexed_text")
+        self.assertEqual(result["excerpts"][0]["document"], "parking.md")
+        _, params = connection.execute.call_args.args
+        self.assertEqual(params[1:], (property_prefix(self.prop), TOP_K))
 
     @patch("knowledge.OpenAIEmbeddings")
     @patch("knowledge.knowledge_connection")
@@ -50,3 +66,12 @@ class KnowledgeTests(TestCase):
         self.assertEqual(len(profiles), 1)
         self.assertIn("2 nights", profiles[0][1])
         self.assertNotIn("secret", profiles[0][1])
+
+    @patch("knowledge.OpenAIEmbeddings")
+    def test_fast_query_reuses_only_the_same_property_scoped_embedding(self, model):
+        model.return_value.encode.return_value = EmbeddingResult([1] * DIMENSIONS)
+        question = "Synthetic policy " + uuid4().hex
+        query_vector(property_prefix(self.prop), question, 2.5)
+        query_vector(property_prefix(self.prop), question, 2.5)
+        query_vector(property_prefix(self.other), question, 2.5)
+        self.assertEqual(model.return_value.encode.call_count, 2)

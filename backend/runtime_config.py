@@ -2,6 +2,8 @@
 
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, build_opener
 
 from dotenv import load_dotenv
 
@@ -21,13 +23,6 @@ def embedding_api_key():
     return os.getenv("EMBEDDING_API_KEY") or llm_api_key()
 
 
-def cloudbeds_credentials():
-    return (
-        os.getenv("CLOUDBEDS_API_TOKEN", "").strip(),
-        os.getenv("CLOUDBEDS_PROPERTY_ID", "").strip(),
-    )
-
-
 def mews_client_token():
     return (os.getenv("MEWS_CLIENT_TOKEN") or os.getenv("Mews_ClientToken", "")).strip()
 
@@ -38,3 +33,23 @@ def mews_access_token():
 
 def property_secret(variable):
     return os.getenv(variable, "").strip() if variable else ""
+
+
+def provider_base_url(variable, default):
+    value = os.getenv(variable, default).rstrip("/")
+    url = urlsplit(value)
+    local = url.hostname in {"localhost", "127.0.0.1", "::1"}
+    production = os.getenv("APP_ENV", "development").strip().lower() == "production"
+    if (not url.hostname or url.username is not None or url.query or url.fragment
+            or not (url.scheme == "https" or (url.scheme == "http" and local and not production))):
+        raise ValueError("Invalid provider base URL.")
+    return value
+
+
+class NoProviderRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def open_provider_request(request, *, timeout):
+    return build_opener(NoProviderRedirects()).open(request, timeout=timeout)

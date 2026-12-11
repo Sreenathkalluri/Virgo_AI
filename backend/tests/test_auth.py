@@ -100,6 +100,49 @@ class AuthTests(unittest.TestCase):
         self.execute.return_value.fetchone.return_value={"id":1,"email":EMAIL}
         self.assertEqual(self.client.get("/auth/me").json(),{"user":{"id":1,"email":EMAIL}})
 
+    def test_password_change_checks_current_password_and_revokes_other_sessions(self):
+        self.client.cookies.set(auth.COOKIE_NAME, "fake-session")
+        self.execute.return_value.fetchone.side_effect = [
+            {"id": 1, "email": EMAIL}, {"password_hash": self.password_hash},
+        ]
+        replacement = "a-different-long-password"
+        result = self.client.post("/auth/password", json={
+            "current_password": PASSWORD, "new_password": replacement,
+        })
+        self.assertEqual(result.status_code, 200)
+        update, revoke = self.execute.call_args_list[-2:]
+        self.assertTrue(auth.password_hasher.verify(replacement, update.args[1][0]))
+        self.assertEqual(revoke.args[1], (1, auth.hash_token("fake-session")))
+        self.assertNotIn(replacement, result.text)
+
+    def test_incorrect_current_password_does_not_write(self):
+        self.client.cookies.set(auth.COOKIE_NAME, "fake-session")
+        self.execute.return_value.fetchone.side_effect = [
+            {"id": 1, "email": EMAIL}, {"password_hash": self.password_hash},
+        ]
+        result = self.client.post("/auth/password", json={
+            "current_password": "wrong", "new_password": "a-different-long-password",
+        })
+        self.assertEqual(result.status_code, 400)
+        self.assertEqual(self.execute.call_count, 2)
+
+    def test_saving_preferences_checks_property_access_and_preserves_role(self):
+        self.client.cookies.set(auth.COOKIE_NAME, "fake-session")
+        self.execute.return_value.fetchone.side_effect = [
+            {"id": 1, "email": EMAIL},
+            {"display_name": "Alex Morgan", "default_property_id": "hotel-1",
+             "account_role": "Manager", "account_plan": None},
+        ]
+        with patch("pms_config.authorized_property") as authorize:
+            response = self.client.post("/auth/profile", json={
+                "display_name": " Alex Morgan ", "default_property_id": "hotel-1",
+                "account_role": "Owner",
+            })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["account_role"], "Manager")
+        self.assertEqual(self.execute.call_args.args[1], ("Alex Morgan", "hotel-1", 1))
+        authorize.assert_called_once_with("hotel-1", {"id": 1, "email": EMAIL})
+
     def test_logout_revokes_and_clears_cookie(self):
         self.client.cookies.set(auth.COOKIE_NAME,"fake-session")
         result=self.client.post("/auth/logout")

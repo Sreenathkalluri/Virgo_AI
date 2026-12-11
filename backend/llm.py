@@ -2,22 +2,36 @@
 import json
 import os
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
+from urllib.request import Request
 
 from fastapi import HTTPException
 
+from chat_latency import provider_timeout
+from runtime_config import llm_api_key, open_provider_request as urlopen, provider_base_url
 
-def complete_message(messages, tools=None, tool_choice="auto"):
-    key = os.getenv("LLM_API_KEY")
+
+def complete_message(messages, tools=None, tool_choice="auto", *, timeout=90, concise=False):
+    key = llm_api_key()
     if not key:
         raise HTTPException(503, "Set LLM_API_KEY in backend/.env and restart the API.")
-    base_url = os.getenv("LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+    try:
+        base_url = provider_base_url("LLM_BASE_URL", "https://api.openai.com/v1")
+    except ValueError:
+        raise HTTPException(503, "The chat provider URL is invalid.") from None
     model = os.getenv("LLM_MODEL", "gpt-5-mini")
     payload = {
         "model": model,
         "messages": messages,
         "stream": False,
     }
+    if urlsplit(base_url).hostname == "api.openai.com" and (
+        model == "gpt-5-mini" or model.startswith("gpt-5-mini-")
+    ):
+        if concise:
+            payload.update(reasoning_effort="minimal", max_completion_tokens=400)
+        elif tools is not None:
+            payload["reasoning_effort"] = "low"
     if tools is not None:
         payload.update(tools=tools, tool_choice=tool_choice, parallel_tool_calls=False)
     request = Request(
@@ -31,7 +45,7 @@ def complete_message(messages, tools=None, tool_choice="auto"):
         method="POST",
     )
     try:
-        with urlopen(request, timeout=90) as response:
+        with urlopen(request, timeout=provider_timeout(timeout)) as response:
             result = json.load(response)
     except HTTPError as exc:
         status = exc.code
@@ -43,7 +57,9 @@ def complete_message(messages, tools=None, tool_choice="auto"):
             429: "LLM usage limit reached. Try again later or check your provider quota.",
         }.get(status, "LLM provider request failed. Check provider availability and model settings.")
         raise HTTPException(429 if status == 429 else 502, detail) from None
-    except (URLError, TimeoutError, OSError):
+    except (URLError, TimeoutError, OSError) as exc:
+        if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
+            raise HTTPException(504, "The model took too long to respond.") from None
         raise HTTPException(502, "Could not reach the LLM provider. Try again later.") from None
     except (ValueError, UnicodeError):
         raise HTTPException(502, "LLM provider returned an invalid response.") from None

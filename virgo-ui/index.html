@@ -3,36 +3,56 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
-    <meta name="description" content="Virgo AI is a hotel operations workspace for property dashboards and AI-assisted reporting." />
-    <meta name="theme-color" content="#dcecf8" />
-    <link rel="icon" type="image/png" sizes="48x48" href="/virgo-icon.png" />
+    <meta name="description" content="Virgo AI is a workspace for hotel dashboards, property reporting, and AI-assisted chat." />
+    <meta name="theme-color" content="#fbfaf8" />
+    <meta name="referrer" content="no-referrer" />
+    <link rel="icon" type="image/svg+xml" sizes="any" href="/virgo-mark.svg" />
     <title>Virgo AI | Hotel Operations</title>
     <style>
-      body { margin: 0; background: #dcecf8; }
+      body {
+        margin: 0;
+        background: #fbfaf8;
+        color: #0f1b33;
+      }
+
       .virgo-startup {
         box-sizing: border-box;
+        display: grid;
         min-height: 100vh;
         min-height: 100dvh;
-        display: grid;
-        place-items: center;
+        place-content: center;
+        justify-items: center;
+        gap: 8px;
         padding: 24px;
+        font: 400 14px/1.6 Poppins, system-ui, sans-serif;
         text-align: center;
-        color: #173149;
-        font-family: system-ui, sans-serif;
       }
-      .virgo-startup img { display: block; margin: 0 auto 12px; }
-      .virgo-startup strong { font-size: 24px; font-weight: 600; }
-      .virgo-startup p { margin: 8px 0 0; color: #405d75; font-size: 14px; }
+
+      .virgo-startup img {
+        display: block;
+        margin-bottom: 4px;
+      }
+
+      .virgo-startup strong {
+        font-size: 24px;
+        font-weight: 600;
+        line-height: 1.3;
+      }
+
+      .virgo-startup span,
+      .virgo-startup noscript {
+        color: #5e667a;
+      }
     </style>
+    <noscript><style>.virgo-startup [role="status"] { display: none; }</style></noscript>
   </head>
   <body>
     <div id="root">
       <div class="virgo-startup">
-        <div>
-          <img src="/virgo-icon.png" alt="" width="48" height="48" />
-          <strong>Virgo AI</strong>
-          <noscript><p>Enable JavaScript to open the workspace.</p></noscript>
-        </div>
+        <img src="/virgo-mark.svg" alt="" width="48" height="48" />
+        <strong>Virgo AI</strong>
+        <span role="status">Opening your workspace…</span>
+        <noscript>Enable JavaScript to open your workspace.</noscript>
       </div>
     </div>
     <script type="module" src="/src/main.tsx"></script>

@@ -31,9 +31,9 @@ class WorkerRecoveryTests(IsolatedAsyncioTestCase):
         service = Mock()
         service.sync.side_effect = [failed, failed, failed, failed, ()]
         sleep = AsyncMock(side_effect=[None, None, None, None, asyncio.CancelledError])
-        with patch.dict("os.environ", {"PMS_RECONCILE_SECONDS": "300"}), \
+        with patch.dict("os.environ", {"PMS_RECONCILE_SECONDS": "300", "PMS_MEWS_RECONCILE_SECONDS": "600"}), \
                 patch("pms_worker.cache", return_value=service), \
-                patch("pms_worker.MewsAdapter.retry_after", side_effect=[25, 0, 0]), \
+                patch("pms_adapter_mews.MewsAdapter.retry_after", side_effect=[25, 0, 0]), \
                 patch("pms_worker.asyncio.sleep", sleep):
             with self.assertRaises(asyncio.CancelledError):
                 await reconcile(prop, entities)
@@ -41,7 +41,7 @@ class WorkerRecoveryTests(IsolatedAsyncioTestCase):
             call(prop, entities=entities), call(prop, entities=failed), call(prop, entities=failed),
             call(prop, entities=failed), call(prop, entities=entities),
         ])
-        self.assertEqual(sleep.await_args_list, [call(25), call(30), call(60), call(300), call(300)])
+        self.assertEqual(sleep.await_args_list, [call(25), call(30), call(60), call(600), call(600)])
 
 
 def reservation(prop, record_id, version="2026-08-01T00:00:00+00:00", status="confirmed"):
@@ -78,6 +78,29 @@ class CacheTests(PostgresTestCase):
         self.adapter = AdapterDouble(self.prop)
         self.service.adapter = lambda _: self.adapter
         self.entity = "reservations"
+
+    def test_mews_cache_misses_coalesce_and_retry_until_snapshot_is_published(self):
+        prop = property_context(provider="mews")
+        self.service.background_reads = True
+        self.adapter = AdapterDouble(prop)
+        queue = self.service.mews_refresh_queue(prop)
+        for _ in range(2):
+            with self.assertRaisesRegex(PMSError, "cache_warming"):
+                self.service.scan(prop, self.entity, cached_only=True)
+        self.assertEqual(self.store.queue_size(queue), 1)
+        self.adapter.fail = True
+        self.service.drain_mews_refreshes(prop)
+        self.assertFalse(self.service.metadata(prop, self.entity)["available"])
+        deferred = self.store.queue_score(queue, self.entity)
+        self.service.request_mews_refresh(prop, self.entity)
+        self.assertEqual(self.store.queue_score(queue, self.entity), deferred)
+        self.adapter.fail = False
+        self.store.put_queue_item(queue, {self.entity: 0}, only_if_present=True)
+        self.service.drain_mews_refreshes(prop)
+        meta, pages = self.service.scan(prop, self.entity, cached_only=True)
+        self.assertTrue(meta["fresh"])
+        self.assertEqual([row["id"] for page in pages for row in page], ["first", "second"])
+        self.assertEqual(self.store.queue_size(queue), 0)
 
     def test_partial_publish_preserves_prior_generation_and_can_recover(self):
         self.service.sync_entity(self.prop, self.entity)
@@ -138,6 +161,17 @@ class CacheTests(PostgresTestCase):
         self.service.update(self.prop, self.entity, "first", event=True)
         self.assertEqual(self.store.get_field(key, "@revision"), revision)
         self.assertIsNone(self.store.get_field(key, "@event"))
+
+    def test_full_reconciliation_preserves_revision_until_records_change(self):
+        self.service.sync_entity(self.prop, self.entity)
+        key = self.service.key(self.prop, self.entity)
+        revision = self.store.get_field(key, "@revision")
+        self.service.sync_entity(self.prop, self.entity, force=True)
+        self.assertEqual(self.store.get_field(key, "@revision"), revision)
+        self.adapter.rows.pop()
+        self.service.sync_entity(self.prop, self.entity, force=True)
+        self.assertNotEqual(self.store.get_field(key, "@revision"), revision)
+        self.assertFalse(self.store.has_field(key, "second"))
 
     def test_daily_count_retries_a_changed_snapshot_without_reusing_partial_rows(self):
         old = reservation(self.prop, "old")
@@ -214,6 +248,51 @@ class CacheTests(PostgresTestCase):
             self.service.warm_availability(prop)
             self.assertEqual(fetch.call_count, 2)
 
+    def test_mews_availability_backfill_populates_every_night_without_individual_reads(self):
+        today = datetime.now(self.prop.timezone).date()
+        prop = replace(self.prop, provider="mews", history_from=today - timedelta(days=3),
+                       reservation_future_days=2)
+        self.service.background_reads = True
+
+        def daily_reports(start, end):
+            return [{"rooms": 10, "booked_room_nights": offset} for offset in range((end - start).days)]
+
+        with patch.object(self.adapter, "room_availability_days", create=True, side_effect=daily_reports) as fetch:
+            self.assertEqual(self.service.backfill_mews_availability(prop), (today, today + timedelta(days=3)))
+            self.assertEqual(self.service.backfill_mews_availability(prop), (prop.history_from, today))
+            self.assertIsNone(self.service.backfill_mews_availability(prop))
+            for offset in range(6):
+                day = prop.history_from + timedelta(days=offset)
+                report = self.service.mews_room_availability(prop, day, day + timedelta(days=1), cached_only=True)
+                self.assertEqual(report["booked_room_nights"], offset % 3)
+                self.assertTrue(report["data"]["fresh"])
+            self.assertEqual(fetch.call_count, 2)
+
+    def test_mews_rate_limited_availability_stays_queued_until_retried(self):
+        self.service.background_reads = True
+        prop = replace(self.prop, provider="mews")
+        today = datetime.now(prop.timezone).date()
+        night = today - timedelta(days=2)
+        end = night + timedelta(days=1)
+        base = self.service.availability_key(prop)
+        queue, item = base + ":pending", f"{night}/{end}"
+        self.service.request_availability(base, night, end)
+        with (
+            patch.object(self.adapter, "room_availability", create=True,
+                         side_effect=[PMSError("provider_rate_limited"), {"rooms": 10}]) as fetch,
+            patch.object(self.adapter, "room_availability_days", create=True, return_value=[{}, {}, {}]),
+        ):
+            self.service.warm_availability(prop)
+            self.assertIsNotNone(self.store.queue_score(queue, item))
+            self.service.warm_availability(prop)
+            fetch.assert_called_once_with(night, end)
+            self.assertIsNotNone(self.store.queue_score(queue, item))
+            self.store.delete(f"{base}:{night}:{end}:error")
+            self.store.put_queue_item(queue, {item: 0}, only_if_present=True)
+            self.service.warm_availability(prop)
+            self.assertEqual(self.service.mews_room_availability(prop, night, end)["rooms"], 10)
+            self.assertIsNone(self.store.queue_score(queue, item))
+
     def test_mews_availability_retries_exact_day_when_provider_rejects_adjacent_days(self):
         prop = replace(self.prop, provider="mews")
         today = datetime.now(prop.timezone).date()
@@ -285,6 +364,61 @@ class CacheTests(PostgresTestCase):
             self.assertTrue(self.service.metadata(prop, self.entity)["fresh"])
         self.adapter.fetch_incremental_updates.assert_called_once()
         self.assertEqual(self.store.get_field(key, "@revision"), revision)
+
+    @patch.dict("os.environ", {"TEST_PMS_TOKEN": "test-token", "MEWS_CLIENT_TOKEN": "test-client"})
+    def test_mews_reservations_stay_available_through_midnight_and_throttling(self):
+        prop = property_context(provider="mews")
+        today = datetime.now(prop.timezone).date()
+        row = reservation(prop, "first")
+        row["created_at"] = "2026-09-01T00:00:00+00:00"
+        adapter = MewsAdapter(prop, None)
+        adapter.validate_connection = Mock()
+        adapter.fetch_initial_data = Mock(return_value=iter([[row]]))
+        adapter.fetch_incremental_updates = Mock(side_effect=PMSError("provider_rate_limited"))
+        self.service.adapter = lambda _: adapter
+        self.service.sync_entity(prop, "reservations")
+        key = self.service.key(prop, "reservations")
+        self.assertGreater(self.store.ttl(key), 47 * 3600)
+        meta = self.service.metadata(prop, "reservations")
+        self.assertTrue(self.service.current_coverage(prop, "reservations", meta, today + timedelta(days=1)))
+        with patch("pms_cache_common.now", return_value=datetime.now(prop.timezone) + timedelta(days=1)):
+            self.assertEqual(self.service.sync(prop, entities=("reservations",)), ("reservations",))
+            result = PMSQueries(self.service, prop, allow_stale=True).execute(
+                "get_booking_activity", {"start": "2026-09-01", "end": "2026-09-02"},
+            )
+        self.assertEqual(result["count"], 1)
+        self.assertTrue(result["data"]["available"])
+        self.assertEqual(result["data"]["error"], "provider_rate_limited")
+        adapter.fetch_initial_data.assert_called_once()
+        adapter.fetch_incremental_updates.assert_called_once()
+
+    @patch.dict("os.environ", {"TEST_PMS_TOKEN": "fake", "MEWS_CLIENT_TOKEN": "fake-client"})
+    def test_mews_revenue_poll_keeps_prior_total_when_a_later_page_fails(self):
+        prop = property_context(provider="mews")
+        entity = "financial_transactions"
+        adapter = MewsAdapter(prop, None)
+        adapter.validate_connection = Mock()
+        adapter.fetch_initial_data = Mock(return_value=iter([[{"id": "item", "amount": "10.00"}]]))
+        self.service.adapter = lambda _: adapter
+        self.service.sync_entity(prop, entity)
+        key = self.service.key(prop, entity)
+        original = self.store.get_field(key, "item")
+        revision = self.store.get_field(key, "@revision")
+
+        def failed_poll(*args):
+            yield [{"id": "item", "amount": "20.00"}]
+            raise PMSError("provider_rate_limited")
+
+        adapter.fetch_incremental_updates = failed_poll
+        with self.assertRaisesRegex(PMSError, "provider_rate_limited"):
+            self.service.poll_entity(prop, entity)
+        self.assertEqual(self.store.get_field(key, "item"), original)
+        self.assertEqual(self.store.get_field(key, "@revision"), revision)
+
+        adapter.fetch_incremental_updates = Mock(return_value=iter([[{"id": "item", "amount": "20.00"}]]))
+        self.service.poll_entity(prop, entity)
+        self.assertNotEqual(self.store.get_field(key, "item"), original)
+        self.assertTrue(self.service.metadata(prop, entity)["complete"])
 
     def test_dashboard_financial_summary_is_reused_until_records_change(self):
         day = datetime.now(self.prop.timezone).date()
@@ -360,6 +494,24 @@ class CacheTests(PostgresTestCase):
 
 
 class ProviderTests(TestCase):
+    @patch.dict("os.environ", {"TEST_PMS_TOKEN": "fake", "MEWS_CLIENT_TOKEN": "fake-client"})
+    def test_mews_revenue_poll_reconciles_the_full_property_day(self):
+        # The fall clock change makes this property day 25 hours long.
+        end = datetime.fromisoformat("2026-10-25T10:00:00+00:00")
+        start = end - timedelta(minutes=10)
+        prop = replace(property_context(provider="mews"), timezone=ZoneInfo("Europe/Budapest"))
+        with httpx.Client() as http:
+            adapter = MewsAdapter(prop, http)
+            with patch.object(adapter, "pages", side_effect=([], [])) as pages:
+                list(adapter.fetch_incremental_updates("financial_transactions", start, end))
+
+        self.assertEqual([call.args for call in pages.call_args_list], [
+            ("financial_transactions", {"UpdatedUtc": {"StartUtc": start.isoformat(), "EndUtc": end.isoformat()}}),
+            ("financial_transactions", {"ConsumedUtc": {
+                "StartUtc": "2026-10-24T22:00:00+00:00", "EndUtc": "2026-10-25T23:00:00+00:00",
+            }}),
+        ])
+
     @patch.dict("os.environ", {"TEST_PMS_TOKEN": "fake"})
     def test_cloudbeds_operational_counts_separate_housekeeping_from_checked_in_guests(self):
         prop = property_context()
@@ -490,7 +642,7 @@ class ProviderTests(TestCase):
             httpx.Response(429, headers={"Retry-After": "30"}),
             httpx.Response(200, json={"Enterprise": {"Id": prop.source_id}}),
         ])
-        with patch("pms_adapter_mews.monotonic", side_effect=[0, 0, 0, 30]), \
+        with patch("pms_adapter_base.monotonic", side_effect=[0, 0, 0, 30]), \
                 patch("pms_adapter_mews.sleep") as wait, \
                 httpx.Client(transport=httpx.MockTransport(transport)) as client:
             adapter = MewsAdapter(prop, client)
@@ -562,6 +714,38 @@ class LiveRouteTests(PostgresTestCase):
         self.service = PMSCache(self.store, None)
         self.service.adapter = lambda _: self.adapter
 
+    def test_dashboard_sync_refreshes_only_the_selected_night_and_coalesces_clicks(self):
+        prop = replace(self.prop, provider="mews", room_ids=frozenset())
+        self.service.background_reads = True
+        now = datetime.now(prop.timezone)
+        night = now.date() - timedelta(days=3)
+        end = night + timedelta(days=1)
+        url = f"/hotels/{prop.id}/dashboard/availability-sync"
+        payload = {"snapshot_date": night.isoformat()}
+        report = {"rooms": 12, "booked_room_nights": 6, "unbooked_room_nights": 6, "booked_occupancy_percent": 50}
+        self.service.save_mews_availability_days(prop, night, end, [{**report, "booked_room_nights": 4}],
+                                                 now - timedelta(minutes=5))
+        with (
+            patch("pms_config.properties", return_value={prop.id: prop}),
+            patch("routes.pms.cache", return_value=self.service),
+            patch.object(self.adapter, "room_availability", create=True, return_value=report) as fetch,
+            patch.object(self.adapter, "room_availability_days", create=True, return_value=[{}, {}, {}]),
+        ):
+            for _ in range(2):
+                response = self.client.post(url, json=payload)
+                self.assertEqual(response.status_code, 202)
+                self.assertEqual(response.json()["status"], "queued")
+            fetch.assert_not_called()
+            old = self.client.get(f"/hotels/{prop.id}/dashboard", params=payload).json()
+            self.assertEqual(old["kpis"]["roomsOccupied"], 4)
+            self.assertEqual(old["availabilitySync"], "queued")
+            self.service.warm_availability(prop)
+            fetch.assert_called_once_with(night, end)
+            updated = self.client.get(f"/hotels/{prop.id}/dashboard", params=payload).json()
+            self.assertEqual(updated["kpis"]["roomsOccupied"], 6)
+            self.assertEqual(updated["availabilitySync"], "ready")
+            self.assertEqual(self.client.post(url, json=payload).json()["status"], "ready")
+
     def test_property_membership_controls_catalog_and_status(self):
         with patch("routes.pms.properties", return_value={self.prop.id: self.prop}), \
                 patch("pms_config.properties", return_value={self.prop.id: self.prop}), \
@@ -592,6 +776,30 @@ class LiveRouteTests(PostgresTestCase):
             "calculate_revenue", {"start": future.isoformat(), "end": end},
         )
         self.assertEqual(actuals["error"], "posted_financials_unavailable_for_future_dates")
+
+    def test_find_booked_night_links_to_nonzero_dashboard_occupancy(self):
+        day = datetime.now(self.prop.timezone).date() - timedelta(days=12)
+        end = day + timedelta(days=1)
+        booked, canceled = self.adapter.rows
+        booked.update(start=day.isoformat(), end=end.isoformat())
+        booked["room_stays"][0].update(start=day.isoformat(), end=end.isoformat())
+        canceled["status"] = "canceled"
+        self.service.sync_entity(self.prop, "reservations")
+        self.service.background_reads = True
+        with (
+            patch("pms_config.properties", return_value={self.prop.id: self.prop}),
+            patch("routes.pms.cache", return_value=self.service),
+            patch.object(self.service, "adapter") as provider,
+        ):
+            found = self.client.get(f"/hotels/{self.prop.id}/booked-night")
+            self.assertEqual(found.status_code, 200)
+            self.assertEqual(found.json()["date"], day.isoformat())
+            report = self.client.post("/hotels/dashboard", json={
+                "hotel_id": self.prop.id, "snapshot_date": found.json()["date"],
+            })
+        self.assertEqual(report.status_code, 200)
+        self.assertEqual(report.json()["kpis"]["occupancyToday"], 50)
+        provider.assert_not_called()
 
     @patch.dict("os.environ", {"TEST_PMS_TOKEN": "test-token"})
     def test_cloudbeds_dashboard_reads_only_the_current_property_date(self):
@@ -696,6 +904,51 @@ class LiveRouteTests(PostgresTestCase):
             self.assertEqual(self.adapter.calls, [])
             self.service.drain_events(prop)
             self.assertEqual(self.adapter.calls, ["first"])
+
+    def test_dashboard_socket_notifies_after_committed_reservation_change(self):
+        from starlette.websockets import WebSocketDisconnect
+
+        prop = replace(self.prop, webhook_env="TEST_WEBHOOK_SECRET")
+        self.service.sync_entity(prop, "reservations")
+        day = date(2026, 9, 1)
+        path = f"/hotels/{prop.id}/dashboard/live?snapshot_date={day}"
+        headers = {"origin": "http://testserver"}
+        with (
+            patch.dict("os.environ", {"TEST_WEBHOOK_SECRET": "expected"}),
+            patch("pms_config.properties", return_value={prop.id: prop}),
+            patch("routes.pms.properties", return_value={prop.id: prop}),
+            patch("routes.pms_live.require_user", return_value=self.user),
+            patch("routes.pms_live.cache", return_value=self.service),
+            patch("routes.pms.cache", return_value=self.service),
+            patch("routes.pms_live.CHECK_INTERVAL", 0.02),
+        ):
+            with self.assertRaises(WebSocketDisconnect):
+                with self.client.websocket_connect(path, headers={"origin": "https://untrusted.example"}):
+                    pass
+            with self.assertRaises(WebSocketDisconnect):
+                with self.client.websocket_connect(path.replace("/one/", "/other/"), headers=headers):
+                    pass
+            with self.client.websocket_connect(path, headers=headers) as stream:
+                initial = stream.receive_json()["revision"]
+                for event_id in (None, "webhook-version"):
+                    self.service.enqueue_event(prop, "reservations", "first", event_id)
+                self.service.drain_events(prop)
+                self.assertEqual(self.adapter.calls, ["first"])
+                self.assertEqual(self.service.dashboard_revision(prop, day), initial)
+
+                self.adapter.rows[0]["status"] = "canceled"
+                response = self.client.post("/webhooks/cloudbeds", json={
+                    "propertyID_str": prop.source_id, "reservationID": "first",
+                    "event": "reservation/status_changed", "timestamp": 12345,
+                }, headers={"X-PMS-Webhook-Secret": "expected"})
+                self.assertEqual(response.status_code, 204)
+                self.service.drain_events(prop)
+                changed = self.service.dashboard_revision(prop, day)
+                self.assertNotEqual(changed, initial)
+                self.assertEqual(stream.receive_json(), {"revision": changed})
+                report = self.client.get(f"/hotels/{prop.id}/dashboard", params={"snapshot_date": day})
+                self.assertEqual(report.status_code, 200)
+                self.assertEqual(report.json()["reservationActivity"]["byStatus"]["canceled"], 1)
 
     def test_mews_service_order_webhook_refreshes_once_per_packet(self):
         prop = replace(self.prop, provider="mews", webhook_env="TEST_WEBHOOK_SECRET")

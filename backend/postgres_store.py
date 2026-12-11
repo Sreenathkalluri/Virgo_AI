@@ -5,6 +5,7 @@ from queue import Empty, Full, LifoQueue
 from threading import Lock
 
 import psycopg
+from psycopg import sql
 from psycopg.rows import tuple_row
 
 from postgres_batch import COMMANDS, TransactionBatch
@@ -14,12 +15,14 @@ from postgres_statements import Statements
 
 
 class PostgresStore:
-    def __init__(self, connect, ttl):
+    def __init__(self, connect, ttl, *, migration_connect=None):
         self.connect = connect
+        self.migration_connect = migration_connect
         self.ttl_seconds = ttl
         self.idle = LifoQueue(maxsize=8)
         self.schema_lock = Lock()
         self.initialized = False
+        self.event_schema = False
 
     @contextmanager
     def transaction(self):
@@ -52,13 +55,68 @@ class PostgresStore:
             if not self.initialized:
                 with self.transaction() as cursor:
                     cursor.execute("SELECT pg_advisory_xact_lock(67513914680342)")
-                    cursor.execute("""
+                    entries, items, history, can_create = cursor.execute("""
                         SELECT to_regclass('pms_cache_entries'), to_regclass('pms_cache_items'),
-                               to_regclass('pms_daily_metrics')
-                    """)
-                    if None in cursor.fetchone():
-                        cursor.execute(Path(__file__).with_name("postgres_cache.sql").read_text(encoding="utf-8"))
+                               to_regclass('pms_daily_metrics'),
+                               has_schema_privilege(current_schema(), 'CREATE')
+                    """).fetchone()
+                    self.event_schema = self._has_event_schema(cursor)
+                    if None in (entries, items, history) or not self.event_schema:
+                        if self.migration_connect:
+                            self._migrate_with_owner(cursor)
+                        elif can_create:
+                            self._apply_schema(cursor)
+                        elif None in (entries, items, history):
+                            raise StorageError("PMS cache schema requires a migration role")
+                        self.event_schema = self._has_event_schema(cursor)
                 self.initialized = True
+
+    @staticmethod
+    def _apply_schema(cursor):
+        cursor.execute(Path(__file__).with_name("postgres_cache.sql").read_text(encoding="utf-8"))
+
+    def _migrate_with_owner(self, runtime):
+        target_query = """SELECT current_database(), current_schema(),
+                                 inet_server_addr(), inet_server_port()"""
+        target = runtime.execute(target_query).fetchone()
+        role = runtime.execute("SELECT current_user").fetchone()[0]
+        # The runtime transaction holds the cross-process migration lock until
+        # the owner transaction has committed and permissions have been checked.
+        with self.migration_connect() as connection, connection.cursor(row_factory=tuple_row) as owner:
+            if owner.execute(target_query).fetchone() != target:
+                raise StorageError("PMS migration connection must target the runtime database and schema")
+            owner.execute(sql.SQL("SET LOCAL search_path TO {}").format(sql.Identifier(target[1])))
+            self._apply_schema(owner)
+            tables = ("pms_cache_entries", "pms_cache_items", "pms_daily_metrics", "pms_events",
+                      "pms_sync_checkpoints", "pms_integration_pauses", "pms_ignored_events")
+            owner.execute(sql.SQL("GRANT SELECT, INSERT, UPDATE, DELETE ON {} TO {}").format(
+                sql.SQL(", ").join(sql.Identifier(target[1], table) for table in tables), sql.Identifier(role),
+            ))
+
+    @staticmethod
+    def _has_event_schema(cursor):
+        return cursor.execute("""
+            SELECT to_regclass('pms_events_terminal_idx') IS NOT NULL AND COALESCE(bool_and(
+                relation IS NOT NULL
+                AND has_table_privilege(relation, 'SELECT')
+                AND has_table_privilege(relation, 'INSERT')
+                AND has_table_privilege(relation, 'UPDATE')
+                AND has_table_privilege(relation, 'DELETE')
+            ), false)
+            FROM unnest(ARRAY[to_regclass('pms_events'), to_regclass('pms_sync_checkpoints'),
+                              to_regclass('pms_integration_pauses'), to_regclass('pms_ignored_events')]) AS tables(relation)
+        """).fetchone()[0]
+
+    def event_schema_ready(self):
+        self.ensure_schema()
+        if not self.event_schema:
+            with self.transaction() as cursor:
+                self.event_schema = self._has_event_schema(cursor)
+        return self.event_schema
+
+    def initialize_event_schema(self):
+        if not self.event_schema_ready():
+            raise StorageError("PMS webhook schema unavailable; configure PMS_MIGRATION_DATABASE_URL")
 
     @contextmanager
     def batch(self):
@@ -103,10 +161,18 @@ class PostgresStore:
             return removed
 
     def snapshot_metadata(self, key, summary_day):
-        names = (key, key + ":error", key + ":writer", key + ":pending",
+        if self.event_schema_ready():
+            pending_query = """SELECT count(*) FROM pms_events
+                               WHERE scope = %s AND status IN ('pending', 'retry', 'processing')"""
+            pending_key = key
+        else:
+            pending_query = """SELECT count(*) FROM entries e JOIN pms_cache_items i ON i.entry_id = e.id
+                               WHERE e.name = %s"""
+            pending_key = key + ":pending"
+        names = (key, key + ":error", key + ":writer", pending_key,
                  f"{key}:daily:{summary_day}" if summary_day is not None else None)
         with self.batch() as batch:
-            return batch.statements.run("""
+            return batch.statements.run(f"""
                 WITH entries AS (
                     SELECT * FROM pms_cache_entries
                     WHERE name = ANY(%s) AND expires_at > statement_timestamp()
@@ -115,11 +181,24 @@ class PostgresStore:
                     SELECT jsonb_object_agg(i.field, i.value)
                     FROM entries e JOIN pms_cache_items i ON i.entry_id = e.id
                     WHERE e.name = %s AND i.field IN ('@snapshot', '@event', '@polled_through', '@revision')
-                ), '{}'::jsonb),
+                ), '{{}}'::jsonb),
                 (SELECT value FROM entries WHERE name = %s),
                 EXISTS (SELECT 1 FROM entries WHERE name = %s),
-                (SELECT count(*) FROM entries e JOIN pms_cache_items i ON i.entry_id = e.id WHERE e.name = %s),
+                ({pending_query}),
                 COALESCE((SELECT round(extract(epoch FROM expires_at - statement_timestamp()))::int
                           FROM entries WHERE name = %s), -2),
                 (SELECT value FROM entries WHERE name = %s)
             """, (list(names), *names[:4], key, names[4])).fetchone()
+
+    def dashboard_versions(self, snapshots, values):
+        self.ensure_schema()
+        with self.transaction() as cursor:
+            return cursor.execute("""
+                SELECT e.name, i.value
+                FROM pms_cache_entries e JOIN pms_cache_items i ON i.entry_id = e.id
+                WHERE e.name = ANY(%s) AND i.field = '@revision' AND e.expires_at > statement_timestamp()
+                UNION ALL
+                SELECT name, md5(value) FROM pms_cache_entries
+                WHERE name = ANY(%s) AND expires_at > statement_timestamp()
+                ORDER BY 1
+            """, (snapshots, values)).fetchall()

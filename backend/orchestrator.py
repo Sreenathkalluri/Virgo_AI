@@ -5,11 +5,15 @@ from typing import TypedDict
 
 
 from fastapi import HTTPException
+from chat_latency import provider_budget
+from chat_partial_answer import partial_answer
 from pms_queries import tool_definitions
 from llm import complete_message
 
-MAX_ROUNDS = 4
-MAX_TOOL_CALLS = 10
+from operational_settings import operational_settings
+
+MAX_ROUNDS = operational_settings().CHAT_MAX_ROUNDS
+MAX_TOOL_CALLS = operational_settings().CHAT_MAX_TOOL_CALLS
 SCOPE_MESSAGE = "I can only answer questions about the selected hotel's stored data."
 SYSTEM_PROMPT = """Answer only questions about the selected hotel using the supplied tools.
 Call tools before stating hotel facts. For unrelated questions, reply exactly:
@@ -36,14 +40,26 @@ class GraphRuntimeUnavailable(Exception):
 def chat_nodes(hotel_id, snapshot_date, definitions, tool_executor):
     def model_node(state: ChatState):
         final_round = state['rounds'] >= MAX_ROUNDS or len(state['trace']) >= MAX_TOOL_CALLS
-        message, model = complete_message(
-            state['messages'], tools=definitions,
-            tool_choice='none' if final_round else 'auto',
-        )
+        try:
+            message, model = complete_message(
+                state['messages'], tools=definitions,
+                tool_choice='none' if final_round else 'auto',
+            )
+        except HTTPException as exc:
+            if state['trace'] and (exc.status_code == 429 or exc.status_code >= 500):
+                answer = partial_answer(state['trace'], empty=None)
+                if answer:
+                    return {'result': {'answer': answer, 'tools_used': state['trace']}}
+            if exc.status_code != 504:
+                raise
+            return {'result': {'answer': partial_answer(state['trace']), 'tools_used': state['trace'],
+                               'scope_refusal': True, 'model_unavailable': True}}
         return {'messages': [*state['messages'], message], 'model_name': model,
                 'final_round': final_round}
 
     def next_step(state: ChatState):
+        if state['result']:
+            return 'done'
         return 'tools' if state['messages'][-1].get('tool_calls') else 'respond'
 
     def tools_node(state: ChatState):
@@ -116,12 +132,13 @@ def build_chat_graph(hotel_id, snapshot_date, definitions, tool_executor):
     builder.add_node('tools', tools_node)
     builder.add_node('respond', respond_node)
     builder.add_edge(START, 'model')
-    builder.add_conditional_edges('model', next_step, {'tools': 'tools', 'respond': 'respond'})
+    builder.add_conditional_edges('model', next_step, {'tools': 'tools', 'respond': 'respond', 'done': END})
     builder.add_edge('tools', 'model')
     builder.add_edge('respond', END)
     return builder.compile()
 
 
+@provider_budget()
 def run_chat(question, hotel_id, snapshot_date, *, tool_executor, history=(),
              definitions=None, system_prompt=SYSTEM_PROMPT):
     """Execute the bounded model and property-scoped tool cycle."""
@@ -144,6 +161,8 @@ def run_chat(question, hotel_id, snapshot_date, *, tool_executor, history=(),
         model_node, next_step, tools_node, respond_node = chat_nodes(*scope)
         for _ in range(MAX_ROUNDS + 1):
             state.update(model_node(state))
+            if state['result']:
+                return state['result']
             if next_step(state) == 'respond':
                 return respond_node(state)['result']
             state.update(tools_node(state))

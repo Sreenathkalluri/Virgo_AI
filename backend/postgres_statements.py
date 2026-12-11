@@ -88,6 +88,20 @@ class Statements:
     def has_field(self, key, field):
         return self.get_field(key, field) is not None
 
+    def same_records(self, first, second):
+        return self.run("""
+            WITH records AS (
+                SELECT e.name, i.field, i.value
+                FROM pms_cache_entries e JOIN pms_cache_items i ON i.entry_id = e.id
+                WHERE e.name IN (%s, %s) AND e.expires_at > statement_timestamp() AND left(i.field, 1) <> '@'
+            )
+            SELECT NOT EXISTS (
+                SELECT 1 FROM (SELECT field, value FROM records WHERE name = %s) a
+                FULL JOIN (SELECT field, value FROM records WHERE name = %s) b USING (field)
+                WHERE a.value IS DISTINCT FROM b.value
+            )
+        """, (first, second, first, second)).fetchone()[0]
+
     def set_fields(self, key, field=None, value=None, *, mapping=None):
         mapping = mapping if mapping is not None else {field: value}
         entry = self.ensure_entry(key)

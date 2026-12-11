@@ -1,6 +1,7 @@
 # All environment files, including .env.example
 .env
 .env.*
+!.env.example
 
 # Python virtual environments
 .venv/

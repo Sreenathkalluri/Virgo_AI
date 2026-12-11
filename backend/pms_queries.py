@@ -1,9 +1,10 @@
 """Validate and dispatch property-scoped PMS queries."""
 from collections import Counter
+from datetime import timedelta
 
 from pydantic import ValidationError
 
-from pms_adapters import identifier
+from pms_adapters import capabilities, identifier
 from pms_cache_common import now
 from pms_config import PMSError
 from pms_daily_history import read_history
@@ -45,7 +46,7 @@ class PMSQueries(PMSReports):
                 raise PMSError("date_range_must_be_between_1_and_366_days")
             daily_unfiltered = (query.end - query.start).days == 1 and getattr(query, "status", None) is None
             if name == "get_cloudbeds_dashboard":
-                if (not daily_unfiltered or self.prop.provider != "cloudbeds"
+                if (not daily_unfiltered or not capabilities(self.prop.provider).daily_provider_report
                         or query.start != now().astimezone(self.prop.timezone).date()):
                     raise PMSError("cloudbeds_dashboard_requires_current_property_date")
                 return self.cache.cloudbeds_dashboard(self.prop, query.start)
@@ -89,7 +90,7 @@ class PMSQueries(PMSReports):
             result["breakdown_truncated"] = len(breakdown) > 30
         if entity == "rooms":
             result["configured_physical_rooms"] = len(self.prop.room_ids) if self.prop.room_ids else None
-            if self.prop.provider == "cloudbeds":
+            if capabilities(self.prop.provider).operational_occupancy:
                 result["active_rooms_reported"] = active_rooms
         return result
 
@@ -124,5 +125,11 @@ class PMSQueries(PMSReports):
             raise PMSError(meta.get("error") or "financial_history_warming")
         if (query.start.isoformat() < max(configured_start, cached_start) or
                 query.end.isoformat() > meta.get("coverage_until", "9999-12-31")):
+            if capabilities(self.prop.provider).queued_snapshots and entity in {"reservations", "payments", "financial_transactions"}:
+                today = now().astimezone(self.prop.timezone).date()
+                days = self.prop.reservation_future_days if entity == "reservations" else 1
+                if (query.start >= self.prop.history_start(entity) and query.end <= today + timedelta(days=days)
+                        and self.cache.request_mews_refresh(self.prop, entity)):
+                    raise PMSError(meta.get("error") or "cache_warming")
             raise PMSError("dates_outside_cached_provider_coverage")
         return meta, pages

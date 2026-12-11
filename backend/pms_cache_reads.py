@@ -2,9 +2,10 @@
 from datetime import datetime, timedelta
 import json
 
+from pms_adapters import ADAPTERS, capabilities
 from pms_cache_common import encode
 import pms_cache_common
-from pms_config import ENTITIES, PMSError
+from pms_config import PMSError
 from postgres_errors import StorageConflict
 
 
@@ -51,32 +52,39 @@ class SnapshotReads:
         checked_at = pms_cache_common.now()
         age = (checked_at - datetime.fromisoformat(meta["reconciled_at"])).total_seconds()
         reconciled_recently = age <= self.fresh_for and not error
-        mews = meta.get("provider") == "mews"
-        last_sync_age = (checked_at - datetime.fromisoformat(polled)).total_seconds() if mews and polled else age
+        adapter = ADAPTERS.get(meta.get("provider"))
+        spec = adapter.capabilities if adapter else None
+        long_poll_window = bool(spec and spec.incremental_until_expiry)
+        last_sync_age = (checked_at - datetime.fromisoformat(polled)).total_seconds() if long_poll_window and polled else age
         # Leave time for a periodic full rebuild while the current snapshot is still readable.
-        poll_window = self.ttl - min(self.fresh_for, self.ttl // 2) if mews else self.fresh_for
+        snapshot_ttl = self.mews_reservation_ttl if spec and spec.extended_reservation_cache and key.endswith(":reservations") else self.ttl
+        rebuild_margin = min(self.fresh_for, snapshot_ttl // 2)
+        poll_window = snapshot_ttl - rebuild_margin if long_poll_window else self.fresh_for
         return {**meta, "available": True, "complete": not bool(error or pending),
                 "fresh": last_sync_age <= self.fresh_for and not error and not pending,
                 "reconciled_recently": reconciled_recently,
-                "can_poll": age <= poll_window and error in (
+                "can_poll": age <= poll_window and (not long_poll_window or expires_in > rebuild_margin) and error in (
                     None, "incremental_poll_failed", "provider_rate_limited", "event_refresh_failed"),
                 "last_event_at": last_event, "polled_through": polled, "error": error,
                 "writing": bool(writing), "pending_events": pending, "expires_in_seconds": expires_in}, revision
 
     def status(self, prop):
-        return {entity: self.metadata(prop, entity) for entity in ENTITIES}
+        return {entity: self.metadata(prop, entity) for entity in capabilities(prop.provider).resources}
 
     @staticmethod
     def current_coverage(prop, entity, meta, local_day):
         if entity in {"payments", "financial_transactions"}:
             return (meta.get("coverage_from") == prop.history_start(entity).isoformat()
                     and meta.get("coverage_until", "") > local_day.isoformat())
-        if prop.provider == "mews" and entity == "reservations" and "coverage_until" in meta:
+        if capabilities(prop.provider).bounded_stays and entity == "reservations" and "coverage_until" in meta:
             horizon = local_day + timedelta(days=prop.reservation_future_days)
-            return meta["coverage_until"] >= horizon.isoformat()
+            return (meta.get("coverage_from", prop.history_from.isoformat()) <= prop.history_from.isoformat()
+                    and meta["coverage_until"] >= horizon.isoformat())
         return True
 
     def record(self, prop, entity, record_id):
+        if entity not in capabilities(prop.provider).resources:
+            raise PMSError("unsupported_entity")
         key = self.key(prop, entity)
         meta = self.metadata(prop, entity)
         row = self.store.get_field(key, record_id) if meta["fresh"] else None
@@ -92,8 +100,12 @@ class SnapshotReads:
                      "scope": "single_record", "fetched_at": pms_cache_common.now().isoformat()}
 
     def scan(self, prop, entity, *, allow_stale=False, include_revision=False, summary_day=None, cached_only=False):
+        if entity not in capabilities(prop.provider).resources:
+            raise PMSError("unsupported_entity")
         key = self.key(prop, entity)
         meta, revision = self._read_metadata(key, summary_day=summary_day)
+        if not meta["fresh"] and not meta["writing"]:
+            self.request_mews_refresh(prop, entity)
         if meta["pending_events"] and not (allow_stale and meta["available"]):
             if self.background_reads and not meta["available"] and meta["error"] != "cache_warming":
                 raise PMSError(meta["error"])
@@ -125,9 +137,20 @@ class SnapshotReads:
                 yield rows
             if cursor == 0:
                 break
-        with self.store.batch() as batch:
-            batch.get_field(key, "@revision")
-            batch.queue_size(key + ":pending")
-            current, pending = batch.execute()
+        if self.store.event_schema_ready():
+            with self.store.batch() as batch:
+                current, pending = batch.statements.run("""
+                    SELECT (
+                        SELECT i.value FROM pms_cache_entries e
+                        JOIN pms_cache_items i ON i.entry_id = e.id
+                        WHERE e.name = %s AND e.expires_at > statement_timestamp() AND i.field = '@revision'
+                    ), EXISTS (SELECT 1 FROM pms_events WHERE scope = %s
+                        AND status IN ('pending', 'retry', 'processing'))
+                """, (key, key)).fetchone()
+        else:
+            with self.store.batch() as batch:
+                batch.get_field(key, "@revision")
+                batch.queue_size(key + ":pending")
+                current, pending = batch.execute()
         if current != revision or pending and not allow_stale:
             raise PMSError("cache_changed_during_read")

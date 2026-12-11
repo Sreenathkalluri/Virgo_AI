@@ -1,27 +1,50 @@
 import hashlib
 import os
 import secrets
+import unicodedata
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from pydantic import BaseModel, EmailStr, Field, SecretStr
+from pydantic import BaseModel, EmailStr, Field, SecretStr, field_validator
 from pwdlib import PasswordHash
 from psycopg.errors import UniqueViolation
+from starlette.requests import HTTPConnection
+
+from security import PRODUCTION, check_browser_write, rate_limit_signed_in, rate_limits
 
 
 password_hasher = PasswordHash.recommended()
 dummy_hash = password_hasher.hash(secrets.token_urlsafe(32))
 
 COOKIE_NAME = "hotel_session"
-SESSION_SECONDS = 8 * 60 * 60
+from operational_settings import operational_settings
+
+SESSION_SECONDS = operational_settings().APP_SESSION_SECONDS
 
 # False for local HTTP; enable for HTTPS deployment.
-COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() == "true"
+COOKIE_SECURE = PRODUCTION or os.getenv("COOKIE_SECURE", "false").lower() == "true"
 
 
 class Credentials(BaseModel):
     email: EmailStr
     password: SecretStr = Field(min_length=15, max_length=128)
+
+
+class ProfileSettings(BaseModel):
+    display_name: str = Field(max_length=100)
+    default_property_id: str | None = Field(default=None, min_length=1, max_length=160)
+
+    @field_validator("display_name")
+    @classmethod
+    def clean_display_name(cls, value):
+        if any(unicodedata.category(char) in {"Cc", "Cs", "Cf"} for char in value):
+            raise ValueError("Display name contains unsupported characters.")
+        return value.strip()
+
+
+class PasswordChange(BaseModel):
+    current_password: SecretStr = Field(min_length=1, max_length=128)
+    new_password: SecretStr = Field(min_length=15, max_length=128)
 
 
 def hash_token(token: str) -> str:
@@ -32,20 +55,7 @@ def build_auth(connect, *, session_connect=None):
     open_session_connection = session_connect or connect
     def check_origin(request: Request):
         """Reject browser writes from unexpected origins."""
-        if request.method in {"GET", "HEAD", "OPTIONS"}:
-            return
-
-        origin = request.headers.get("origin")
-        allowed = {str(request.base_url).rstrip("/")}
-
-        frontend = os.getenv("FRONTEND_ORIGIN")
-        if frontend:
-            allowed.add(frontend.rstrip("/"))
-
-        if (origin and origin not in allowed) or (
-            not origin and request.headers.get("sec-fetch-site") == "cross-site"
-        ):
-            raise HTTPException(403, "Request origin is not allowed.")
+        check_browser_write(request)
 
     router = APIRouter(
         prefix="/auth",
@@ -53,8 +63,9 @@ def build_auth(connect, *, session_connect=None):
         dependencies=[Depends(check_origin)],
     )
 
-    def current_user(request: Request):
-        check_origin(request)
+    def current_user(request: HTTPConnection):
+        if request.scope["type"] == "http":
+            check_origin(request)
 
         token = request.cookies.get(COOKIE_NAME)
         if not token:
@@ -77,12 +88,14 @@ def build_auth(connect, *, session_connect=None):
         if user is None:
             raise HTTPException(401, "Session expired or invalid.")
 
+        rate_limit_signed_in(request, user)
         return user
 
     @router.post("/signup", status_code=201)
-    def signup(body: Credentials):
+    def signup(body: Credentials, request: Request):
         # Consistent case-insensitive account lookup for this application.
         email = str(body.email).strip().lower()
+        rate_limits.check("signup-account-ip", (email, request.client.host if request.client else ""), 8, 300)
         password_hash = password_hasher.hash(body.password.get_secret_value())
 
         try:
@@ -115,6 +128,7 @@ def build_auth(connect, *, session_connect=None):
     @router.post("/login")
     def login(body: Credentials, request: Request, response: Response):
         email = str(body.email).strip().lower()
+        rate_limits.check("login-account-ip", (email, request.client.host if request.client else ""), 12, 300)
 
         with connect() as connection:
             user = connection.execute(
@@ -129,7 +143,7 @@ def build_auth(connect, *, session_connect=None):
 
         # Verify a dummy hash for unknown accounts as well.
         stored_hash = user["password_hash"] if user else dummy_hash
-        valid_password = password_hasher.verify(
+        valid_password, replacement_hash = password_hasher.verify_and_update(
             body.password.get_secret_value(), stored_hash
         )
 
@@ -142,14 +156,6 @@ def build_auth(connect, *, session_connect=None):
         )
 
         with connect() as connection:
-            # Replace this browser's previous session.
-            previous = request.cookies.get(COOKIE_NAME)
-            if previous:
-                connection.execute(
-                    "DELETE FROM app_sessions WHERE token_hash = %s",
-                    (hash_token(previous),),
-                )
-
             session = connection.execute(
                 """
                 INSERT INTO app_sessions
@@ -157,13 +163,24 @@ def build_auth(connect, *, session_connect=None):
                 SELECT %s, u.id, %s
                 FROM app_users u
                 JOIN approved_emails a ON a.email = u.email AND a.is_approved = TRUE
-                WHERE u.id = %s AND u.is_active = TRUE
+                WHERE u.id = %s AND u.is_active = TRUE AND u.password_hash = %s
+                FOR UPDATE OF u
                 RETURNING user_id
                 """,
-                (hash_token(token), expires_at, user["id"]),
+                (hash_token(token), expires_at, user["id"], stored_hash),
             ).fetchone()
             if session is None:
                 raise HTTPException(401, "Invalid email or password.")
+            if replacement_hash:
+                connection.execute("UPDATE app_users SET password_hash = %s WHERE id = %s",
+                                   (replacement_hash, user["id"]))
+
+            previous = request.cookies.get(COOKIE_NAME)
+            if previous:
+                connection.execute(
+                    "DELETE FROM app_sessions WHERE token_hash = %s",
+                    (hash_token(previous),),
+                )
 
         response.set_cookie(
             key=COOKIE_NAME,
@@ -194,6 +211,64 @@ def build_auth(connect, *, session_connect=None):
                 raise
             user = None
         return {"user": user}
+
+    @router.get("/profile")
+    def read_profile(user=Depends(current_user)):
+        with connect() as connection:
+            profile = connection.execute(
+                """SELECT display_name, default_property_id, account_role, account_plan
+                   FROM app_users WHERE id = %s""",
+                (user["id"],),
+            ).fetchone()
+        if profile is None:
+            raise HTTPException(401, "Session expired or invalid.")
+        return profile
+
+    @router.post("/profile")
+    def save_profile(body: ProfileSettings, user=Depends(current_user)):
+        from pms_config import authorized_property
+
+        if body.default_property_id:
+            authorized_property(body.default_property_id, user)
+        with connect() as connection:
+            profile = connection.execute(
+                """UPDATE app_users SET display_name = %s, default_property_id = %s
+                   WHERE id = %s AND is_active AND EXISTS (
+                       SELECT 1 FROM approved_emails a WHERE a.email = app_users.email AND a.is_approved
+                   )
+                   RETURNING display_name, default_property_id, account_role, account_plan""",
+                (body.display_name.strip() or None, body.default_property_id, user["id"]),
+            ).fetchone()
+        if profile is None:
+            raise HTTPException(401, "Session expired or invalid.")
+        return profile
+
+    @router.post("/password")
+    def change_password(body: PasswordChange, request: Request, user=Depends(current_user)):
+        token_hash = hash_token(request.cookies[COOKIE_NAME])
+        with connect() as connection:
+            account = connection.execute(
+                """SELECT u.password_hash FROM app_users u
+                   JOIN approved_emails a ON a.email = u.email AND a.is_approved
+                   WHERE u.id = %s AND u.is_active AND EXISTS (
+                       SELECT 1 FROM app_sessions s WHERE s.user_id = u.id
+                       AND s.token_hash = %s AND s.expires_at > NOW()
+                   ) FOR UPDATE OF u""",
+                (user["id"], token_hash),
+            ).fetchone()
+            if account is None:
+                raise HTTPException(401, "Session expired or invalid.")
+            current = body.current_password.get_secret_value()
+            replacement = body.new_password.get_secret_value()
+            if not password_hasher.verify(current, account["password_hash"]):
+                raise HTTPException(400, "Current password is incorrect.")
+            if current == replacement:
+                raise HTTPException(400, "Choose a different password.")
+            connection.execute("UPDATE app_users SET password_hash = %s WHERE id = %s",
+                               (password_hasher.hash(replacement), user["id"]))
+            connection.execute("DELETE FROM app_sessions WHERE user_id = %s AND token_hash <> %s",
+                               (user["id"], token_hash))
+        return {"message": "Password updated. Other sessions were signed out."}
 
     @router.post("/logout")
     def logout(request: Request, response: Response):

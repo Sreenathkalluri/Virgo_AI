@@ -1,34 +1,47 @@
 """Webhook queues and point updates to cached PMS records."""
 import hashlib
 import json
-from time import time
+import logging
+from collections import defaultdict
 from uuid import uuid4
 
-from pms_adapters import MewsAdapter
+from pms_adapter_base import PMSAdapter
+import pms_event_inbox
 from pms_cache_common import encode, timestamp_older
 import pms_cache_common
-from pms_config import ENTITIES, PMSError
+from pms_config import PMSError
+from pms_adapters import capabilities
+from pms_webhook import WebhookChange
 from postgres_store import StorageConflict, StorageError
+
+logger = logging.getLogger(__name__)
 
 
 class EventUpdates:
-    def update(self, prop, entity, record_id, event_id=None, *, event=False, adapter=None):
+    def update(self, prop, entity, record_id, event_id=None, *, event=False, adapter=None, delivery_ids=(), claim_token=None, deletion_hint=False):
         key = self.key(prop, entity)
         point = key + ":record:" + record_id
-        dedup = key + ":event:" + hashlib.sha256(event_id.encode()).hexdigest() if event_id else None
+        deliveries = {*delivery_ids, event_id} - {None}
+        dedup = [key + ":event:" + hashlib.sha256(delivery.encode()).hexdigest() for delivery in sorted(deliveries)]
         with self.store.lock(key + ":writer", timeout=300, blocking_timeout=3) as lock:
-            if dedup and self.store.exists(dedup):
+            if claim_token and not pms_event_inbox.owns_claim(self.store, key, claim_token, sorted(deliveries)):
+                raise PMSError("event_claim_lost")
+            if not claim_token and dedup and all(self.store.exists(delivery) for delivery in dedup):
                 return
             try:
                 adapter = adapter if adapter is not None else self.adapter(prop)
                 adapter.validate_connection()
                 row = adapter.fetch_record(entity, record_id)
+                if claim_token and row is None and not deletion_hint:
+                    raise PMSError("provider_record_not_visible")
             except (PMSError, KeyError, TypeError, ValueError, AttributeError) as exc:
                 rate_limited = str(exc) == "provider_rate_limited"
                 if event and lock.owned():
                     error = "provider_rate_limited" if rate_limited else "event_refresh_failed"
                     self.store.set(key + ":error", error, ttl_seconds=self.ttl)
-                raise PMSError("provider_rate_limited" if rate_limited else "record_refresh_failed") from None
+                if event and isinstance(exc, PMSError):
+                    raise
+                raise PMSError("record_refresh_failed") from None
             lock.renew(300)
             try:
                 with self.store.batch() as batch:
@@ -47,9 +60,9 @@ class EventUpdates:
                     encoded = encode(row) if row else None
                     batch.defer()
                     if snapshot and encoded != previous_snapshot_row:
-                        fields = {"@revision": uuid4().hex}
+                        fields = {"@revision": uuid4().hex, "@changed": pms_cache_common.now().isoformat()}
                         if event:
-                            fields["@event"] = pms_cache_common.now().isoformat()
+                            fields["@event"] = fields["@changed"]
                         if row:
                             fields[record_id] = encoded
                         batch.set_fields(key, mapping=fields)
@@ -59,53 +72,56 @@ class EventUpdates:
                         batch.set(point, encode(row), ttl_seconds=min(self.ttl, self.fresh_for))
                     else:
                         batch.delete(point)
-                    if dedup:
-                        batch.set(dedup, "1", ttl_seconds=min(300, self.fresh_for))
+                    if claim_token:
+                        pms_event_inbox.complete(batch, key, claim_token, sorted(deliveries))
+                    for delivery in dedup if not claim_token else ():
+                        batch.set(delivery, "1", ttl_seconds=min(300, self.fresh_for))
                     batch.execute()
             except StorageConflict:
                 raise PMSError("cache_changed_during_update") from None
             return row
 
+    def enqueue_events(self, prop, changes, ignored=()):
+        pms_event_inbox.enqueue(self, prop, changes, ignored)
+
     def enqueue_event(self, prop, entity, record_id, event_id):
-        queue = self.key(prop, entity) + ":pending"
-        epoch = int(time())
-        # A delivery with a provider version has a deterministic member within this window.
-        # Without a provider version, two identical-looking deliveries may be different changes.
-        event = encode([record_id, event_id or uuid4().hex, epoch // 300])
-        with self.store.lock(queue + ":enqueue", timeout=10, blocking_timeout=2):
-            if self.store.queue_size(queue) >= 5000 and self.store.queue_score(queue, event) is None:
-                raise PMSError("event_queue_full")
-            with self.store.batch() as batch:
-                batch.put_queue_item(queue, {event: epoch}, only_if_absent=True)
-                batch.expire(queue, min(self.ttl, 3600))
-                batch.execute()
+        self.enqueue_events(prop, [WebhookChange(entity, record_id, event_id)])
 
     def drain_events(self, prop):
-        epoch = int(time())
+        if not self.store.event_schema_ready() or pms_event_inbox.paused(self, prop):
+            return
         adapter = None
-        for entity in ENTITIES:
-            queue = self.key(prop, entity) + ":pending"
-            pending = self.store.queue_items_by_score(queue, "-inf", epoch, start=0, num=10)
-            if not pending:
-                continue
-            with self.store.lock(queue + ":drain", timeout=300, blocking=False) as lease:
-                for item in pending:
-                    lease.renew(300)
-                    if self.store.queue_score(queue, item) is None:
-                        continue
-                    record_id, version, bucket = json.loads(item)
-                    if epoch - bucket * 300 >= min(self.ttl, 3600):
-                        self.store.delete_fields(queue, item)
-                        continue
-                    try:
-                        if adapter is None and prop.provider == "mews":
-                            adapter = self.adapter(prop)
-                            if isinstance(adapter, MewsAdapter) and adapter.retry_after(self.http):
-                                return
-                        self.update(prop, entity, record_id, version, event=True, adapter=adapter)
-                    except (PMSError, StorageError) as exc:
-                        self.store.put_queue_item(queue, {item: int(time()) + 30}, only_if_present=True)
-                        if str(exc) == "provider_rate_limited":
-                            return
+        for entity in capabilities(prop.provider).resources:
+            if isinstance(adapter, PMSAdapter) and adapter.retry_after(self.http):
+                return
+            scope = self.key(prop, entity)
+            token, pending = pms_event_inbox.claim(self.store, scope)
+            records = defaultdict(list)
+            for record_id, delivery_id, deletion_hint in pending:
+                records[record_id].append((delivery_id, deletion_hint))
+            for record_id, items in records.items():
+                deliveries = [delivery_id for delivery_id, _ in items]
+                try:
+                    if adapter is None:
+                        adapter = self.adapter(prop)
+                    self.update(prop, entity, record_id, event=True, adapter=adapter,
+                                delivery_ids=deliveries, claim_token=token,
+                                deletion_hint=any(hint for _, hint in items))
+                except (PMSError, StorageError) as exc:
+                    retry_after = adapter.retry_after(self.http) if isinstance(adapter, PMSAdapter) else 0
+                    pms_event_inbox.fail(self.store, prop, scope, token, deliveries, exc, retry_after)
+                    if isinstance(exc, PMSError) and str(exc) in pms_event_inbox.AUTH_ERRORS:
+                        retry_after = max(retry_after, 300)
+                        pause_reason = "integration_authentication_failed"
                     else:
-                        self.store.delete_fields(queue, item)
+                        pause_reason = "provider_rate_limited"
+                    if retry_after:
+                        pms_event_inbox.pause(self, prop, pause_reason, retry_after)
+                        pms_event_inbox.defer_claim(self.store, scope, token, retry_after)
+                        return
+                else:
+                    logger.info("PMS record refresh completed", extra={
+                        "property_id": prop.id, "provider": prop.provider, "resource_type": entity,
+                        "event_id": deliveries[0], "completed_count": len(deliveries),
+                        "processing_status": "completed",
+                    })

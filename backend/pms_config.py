@@ -9,7 +9,10 @@ from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 
-ENTITIES = ("reservations", "guests", "rooms", "payments", "services", "financial_transactions")
+from pms_resources import RESOURCES
+from runtime_config import property_secret
+
+ENTITIES = tuple(RESOURCES)
 
 
 class PMSError(Exception):
@@ -32,14 +35,15 @@ class Property:
     reservation_future_days: int = 366
     room_availability_service_id: str | None = None
     financial_history_from: date | None = None
+    reconcile_seconds: int | None = None
 
     def history_start(self, entity):
-        if entity in {"payments", "financial_transactions"} and self.financial_history_from is not None:
+        if RESOURCES[entity].financial and self.financial_history_from is not None:
             return self.financial_history_from
         return self.history_from
 
     def secret(self, variable):
-        value = os.getenv(variable, "").strip() if variable else ""
+        value = property_secret(variable)
         if not value or any(char in value for char in "\r\n"):
             raise PMSError("missing_or_invalid_credentials")
         return value
@@ -47,6 +51,8 @@ class Property:
 
 @lru_cache(maxsize=1)
 def properties():
+    from pms_adapters import ADAPTERS, capabilities
+
     try:
         settings = json.loads(os.getenv("PMS_PROPERTIES", "{}"))
         result = {}
@@ -54,8 +60,9 @@ def properties():
             if row.get("enabled", True) is False:
                 continue
             provider = row["provider"]
-            if not re.fullmatch(r"[\w-]{1,100}", key, re.ASCII) or provider not in {"mews", "cloudbeds"}:
+            if not re.fullmatch(r"[\w-]{1,100}", key, re.ASCII) or provider not in ADAPTERS:
                 raise ValueError()
+            spec = capabilities(provider)
             source_id = row["source_id"]
             emails = frozenset(email.lower() for email in row.get("emails", []))
             services = tuple(row.get("service_ids", ()))
@@ -66,17 +73,21 @@ def properties():
                 raise ValueError()
             room_service = row.get("room_availability_service_id")
             if room_service is not None and (
-                provider != "mews" or not isinstance(room_service, str)
+                not spec.provider_availability or not isinstance(room_service, str)
                 or not re.fullmatch(r"[A-Za-z0-9_.-]{1,160}", room_service)
                 or services and room_service not in services
             ):
                 raise ValueError()
+            interval = row.get("reconcile_seconds")
+            if interval is not None and (type(interval) is not int or interval < 30):
+                raise ValueError()
             result[key] = Property(
                 key, provider, source_id, row.get("name", key), ZoneInfo(row["timezone"]), emails,
-                row.get("token_env", "MEWS_ACCESS_TOKEN" if provider == "mews" else "CLOUDBEDS_API_TOKEN"),
+                row.get("token_env", spec.token_env),
                 services, date.fromisoformat(row.get("history_from", "2024-01-01")),
                 row.get("webhook_env", ""), frozenset(row.get("room_ids", ())), future_days, room_service,
                 date.fromisoformat(row["financial_history_from"]) if "financial_history_from" in row else None,
+                interval,
             )
         if len({(item.provider, item.source_id) for item in result.values()}) != len(result):
             raise ValueError()

@@ -7,3 +7,7 @@ class StorageError(Exception):
 
 class StorageConflict(StorageError):
     pass
+
+
+class LeaseBusy(StorageConflict):
+    """Another worker holds the requested lease."""

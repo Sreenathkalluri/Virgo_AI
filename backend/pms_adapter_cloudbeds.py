@@ -1,13 +1,16 @@
 """Read-only Cloudbeds provider integration."""
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import json
 import re
+from threading import Lock
+from weakref import WeakKeyDictionary
 
-from cloudbeds import BASE_URL
 from pms_adapter_base import PMSAdapter, identifier, money
-from pms_config import PMSError
+from pms_config import ENTITIES, PMSError
+from pms_capabilities import FinancialFact, IntegrationCapabilities
+from pms_webhook import IgnoredWebhook, InvalidWebhook, WebhookChange
 
 
 DASHBOARD_COUNTS = (
@@ -16,6 +19,7 @@ DASHBOARD_COUNTS = (
     "arrivalsConfirmed", "departuresConfirmed",
 )
 ROOM_BLOCK_COUNTS = ("blocked_dates", "courtesy_hold", "out_of_service", "allotment_block")
+BASE_URL = "https://api.cloudbeds.com/api/v1.3"
 DASHBOARD_BASE_URL = "https://api.cloudbeds.com/api/v1.2"
 
 
@@ -35,7 +39,122 @@ def dashboard_percentage(value):
     return None
 
 
+def _first_event_value(event, *fields):
+    return next((event[field] for field in fields if event.get(field) is not None), None)
+
+
 class CloudbedsAdapter(PMSAdapter):
+    capabilities = IntegrationCapabilities(
+        "Cloudbeds", "CLOUDBEDS_API_TOKEN", ENTITIES,
+        reconcile_groups=((0, ("reservations",)), (0, ENTITIES[1:])), webhooks=True,
+        operational_occupancy=True, daily_provider_report=True, booked_night_lookup=True,
+        unique_snapshot_pages=True, snapshot_error_overlap="cloudbeds_overlapping_pages",
+    )
+    incremental_resources = frozenset({"reservations"})
+    _rate_lock = Lock()
+    _retry_at = WeakKeyDictionary()
+
+    webhook_subscriptions = (
+        "reservation/created", "reservation/status_changed", "reservation/dates_changed",
+        "reservation/accommodation_changed", "reservation/deleted", "guest/created",
+        "guest/details_changed", "housekeeping/room_condition_changed", "accounting/transaction",
+    )
+
+    @staticmethod
+    def room_stay_active(stay):
+        return stay.get("status") != "cancelled"
+
+    @staticmethod
+    def reservation_class(row):
+        status = row.get("status")
+        if status in {"confirmed", "checked_in", "checked_out"}:
+            return "booked"
+        if status in {"canceled", "no_show", "not_confirmed"}:
+            return "excluded"
+        return "other"
+
+    @staticmethod
+    def financial_fact(entity, row):
+        reportable = entity == "payments" or row.get("category") == "REVENUE"
+        room = row.get("account_category") == "ROOM_REVENUE" or row.get("external_relation_kind") == "ROOM_REVENUE"
+        return FinancialFact(reportable, room)
+
+    @staticmethod
+    def financial_basis(entity):
+        return ("signed_posted_payment_transactions_by_service_date" if entity == "payments"
+                else "posted_revenue_accounts_by_service_date")
+
+    @classmethod
+    def cached_endpoint(cls, entity, tool, metadata):
+        if tool == "get_cloudbeds_dashboard":
+            return "GET /api/v1.2/getDashboard"
+        if tool == "get_operational_occupancy":
+            return "GET /api/v1.3/getHousekeepingStatus"
+        if entity in {"financial_transactions", "payments"}:
+            return "POST /accounting/v1.0/transactions"
+        if tool in {"get_reservation_details", "get_guest_information"}:
+            return None
+        return f"GET /api/v1.3/{cls.lists[entity]}"
+
+    @staticmethod
+    def webhook_source(event):
+        if not isinstance(event, dict):
+            raise InvalidWebhook("Invalid event.")
+        try:
+            return identifier(_first_event_value(event, "propertyID_str", "propertyId_str", "propertyID", "propertyId"))
+        except PMSError:
+            raise InvalidWebhook("Invalid event property.") from None
+
+    @staticmethod
+    def webhook_changes(event) -> list[WebhookChange]:
+        kind = event.get("event")
+        if not isinstance(kind, str) or "/" not in kind:
+            raise InvalidWebhook("Invalid event type.")
+        topic = kind.split("/", 1)[0]
+        if topic in {"reservation", "guest", "room", "housekeeping"}:
+            entity, names = {
+                "reservation": ("reservations", ("reservationID_str", "reservationID", "reservationId")),
+                "guest": ("guests", ("guestId_str", "guestID_str", "guestId", "guestID")),
+                "room": ("rooms", ("roomID_str", "roomID", "roomId")),
+                "housekeeping": ("rooms", ("roomID_str", "roomID", "roomId")),
+            }[topic]
+            value = _first_event_value(event, *names)
+            if value is None and kind == "reservation/invoice_requested":
+                return []
+            entities = (entity,)
+        elif kind == "accounting/transaction":
+            value = _first_event_value(event, "transactionId", "transactionID_str", "transactionID")
+            entities = ("financial_transactions", "payments")
+        else:
+            return []
+        try:
+            record_id = identifier(value)
+        except PMSError:
+            raise InvalidWebhook("Invalid event identifier.") from None
+        version = _first_event_value(event, "eventId", "timestamp", "transactionDateTime")
+        event_id = (hashlib.sha256(json.dumps([kind, record_id, version]).encode()).hexdigest()
+                    if isinstance(version, (str, int, float)) else None)
+        deletion = kind == "reservation/deleted"
+        timestamp_value = _first_event_value(event, "timestamp", "transactionDateTime")
+        occurred = None
+        if isinstance(timestamp_value, str) and "T" in timestamp_value:
+            try:
+                parsed = datetime.fromisoformat(timestamp_value.replace("Z", "+00:00"))
+                if parsed.tzinfo is not None:
+                    occurred = parsed.astimezone(timezone.utc)
+            except ValueError:
+                pass
+        return [WebhookChange(entity, record_id, event_id, deletion,
+                              "record.deleted" if deletion else "record.refresh", occurred)
+                for entity in entities]
+
+    @staticmethod
+    def webhook_observations(event, changes):
+        if changes:
+            return []
+        kind = event["event"]
+        classification = "unsupported" if kind == "reservation/invoice_requested" else "unknown"
+        return [IgnoredWebhook.from_type(classification, kind)]
     lists = {"reservations": "getReservations", "guests": "getGuestList",
              "rooms": "getRooms", "services": "getItems"}
     details = {"reservations": ("getReservation", "reservationID"),
@@ -48,8 +167,8 @@ class CloudbedsAdapter(PMSAdapter):
         return {"Authorization": "Bearer " + self.prop.secret(self.prop.token_env), "Accept": "application/json"}
 
     def call(self, endpoint, args=None):
-        field = "propertyIDs" if endpoint in {"getRooms", "getGuestList"} else "propertyID"
-        base_url = DASHBOARD_BASE_URL if endpoint == "getDashboard" else BASE_URL
+        field = "propertyIDs" if endpoint in {"getRooms", "getGuestList", "getRoomTypes"} else "propertyID"
+        base_url = DASHBOARD_BASE_URL if endpoint in {"getDashboard", "getRoomTypes"} else BASE_URL
         body = self.request("GET", base_url + "/" + endpoint,
                             params={**(args or {}), field: self.prop.source_id}, headers=self.headers)
         if body.get("success") is not True or "data" not in body:
@@ -60,6 +179,28 @@ class CloudbedsAdapter(PMSAdapter):
         row = self.checked(self.call("getHotelDetails")["data"], "propertyID")
         if str(row.get("propertyID")) != self.prop.source_id:
             raise PMSError("provider_property_mismatch")
+
+    def room_type_count(self):
+        room_types = set()
+        for page in range(1, 101):
+            payload = self.call("getRoomTypes", {"pageNumber": page, "pageSize": 100, "includeArchived": "false"})
+            rows = payload["data"]
+            total = dashboard_count(payload.get("total"))
+            if not isinstance(rows, list) or total is None:
+                raise PMSError("invalid_cloudbeds_room_types")
+            for raw in rows:
+                item = self.checked(raw, "propertyID")
+                if str(item.get("propertyID")) != self.prop.source_id:
+                    raise PMSError("provider_property_mismatch")
+                room_id = identifier(item.get("roomTypeID"))
+                if room_id in room_types:
+                    raise PMSError("repeated_cloudbeds_room_type")
+                room_types.add(room_id)
+            if len(room_types) == total:
+                return total
+            if not rows or len(room_types) > total:
+                raise PMSError("incomplete_cloudbeds_room_types")
+        raise PMSError("pagination_limit")
 
     def daily_dashboard(self, day):
         row = self.checked(self.call("getDashboard", {"date": day.isoformat()})["data"], "propertyID")

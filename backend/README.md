@@ -29,6 +29,7 @@ emails. Users only see properties assigned to their email.
 # Optional: separate database for PMS and knowledge; defaults to the auth connection.
 # PMS_DATABASE_URL=postgresql://user:password@localhost:5432/virgo
 PMS_KNOWLEDGE_TTL_SECONDS=604800
+CHAT_HISTORY_RETENTION_DAYS=30
 PMS_BACKGROUND_WORKER=1
 PMS_CACHE_TTL_SECONDS=21600
 PMS_CACHE_FRESH_SECONDS=900
@@ -48,8 +49,9 @@ out-of-scope room stays may return unavailable occupancy metrics.
 For a single database, run [database/schema.sql](../database/schema.sql) in pgAdmin
 Query Tool. Use pgvector 0.8 or newer for iterative vector index scans.
 For separate databases, run the authentication section in the authentication
-database and apply [postgres_cache.sql](postgres_cache.sql) and
-[postgres_knowledge.sql](postgres_knowledge.sql) in the PMS database.
+database and apply [postgres_knowledge.sql](postgres_knowledge.sql) in the PMS
+database if you use pgvector indexing. The API and worker initialize the PMS
+cache and webhook tables during startup.
 Set `PMS_DATABASE_URL` to the same PMS database in the API and worker processes.
 
 PMS snapshots and booking profiles default to six hours, controlled by
@@ -57,6 +59,15 @@ PMS snapshots and booking profiles default to six hours, controlled by
 `PMS_KNOWLEDGE_TTL_SECONDS`. Shorter lifetimes apply to retry markers, event
 queues and leases. Queries exclude expired data immediately. The worker deletes
 expired rows in batches and PostgreSQL autovacuum reclaims their space.
+
+Mews reservation snapshots default to 48 hours
+(`PMS_MEWS_RESERVATION_TTL_SECONDS`). Bookings and scheduled movements are
+calculated from the same saved reservations. The worker checks for Mews
+changes every ten minutes by default (`PMS_MEWS_RECONCILE_SECONDS`), staggers
+the first reservation, financial, and room syncs, and honors provider backoff.
+Webhook events can still trigger updates between polls. The initial reservation
+scan includes three extra days at the far end so crossing midnight does not
+force a full reload. Dashboards can show the last saved counts during throttling.
 
 Cache and vector tables are unlogged. Their rows can reside on disk, and a
 PostgreSQL crash or failover can invalidate the cache. Keep cache tables out of
@@ -86,14 +97,39 @@ freshness metadata for older data. For Mews properties without configured room
 IDs, the worker preloads today's provider-calculated availability and fetches
 other requested ranges in the background. The dashboard retries while results
 are warming. Exact record lookups can still call the provider on a cache miss.
+The Mews worker also backfills nightly occupancy and room availability from the
+configured reservation history start through the configured future window.
+It writes one snapshot per date from bounded provider batches. Older nightly
+aggregates are refreshed periodically and retained for at least seven days.
+The Mews dashboard's **Sync availability** action requests a refresh for the
+selected night. Repeated clicks share the same request, previously saved figures
+remain readable, and the dashboard follows the request until it completes.
+Missing or stale Mews snapshots also queue a property-scoped refresh. Repeated
+reads share one request per dataset. The worker uses the existing incremental or
+full API sync, keeps published data readable, and defers retries during rate
+limits. Backfills respect the property's configured reporting coverage.
 
 ## How data reaches PostgreSQL
 
-The workspace starts loading the dashboard as soon as the authenticated
-property is selected. A browser reload reads the existing PostgreSQL snapshots.
-The background worker owns PMS reconciliation independently of browser visits.
-While the tab is visible, the dashboard checks for updated results every
-30 seconds and retries more quickly while the cache is warming.
+The workspace loads the selected property's PostgreSQL snapshots when its
+dashboard opens. The background worker owns PMS reconciliation independently
+of browser visits. While the dashboard is visible, HTTP fallback checks run
+every 30 seconds when the live connection is unavailable.
+
+For persistent chat history, apply [004_chat_history.sql](migrations/004_chat_history.sql)
+to the authentication database before deploying the updated chat API.
+Apply [005_multi_property_chat.sql](migrations/005_multi_property_chat.sql) next
+for cross-property chat. **Portfolio Insights** analyzes two to five authorized
+properties selected in its own filters. Each hotel uses its existing chat and
+PMS data path. A portfolio total requires complete counts for the same metric
+and reporting period. Saved analyses keep the property selection for follow-ups.
+
+Saved chats and portfolio analyses expire 30 days after the last successfully
+saved reply by default. Set `CHAT_HISTORY_RETENTION_DAYS` to change the cutoff
+for all conversations, including existing history. The API hides expired
+conversations immediately and deletes them and their exchanges during its
+five-minute cleanup. Apply [006_chat_history_retention.sql](migrations/006_chat_history_retention.sql)
+to index the cleanup on existing databases.
 
 1. **Start reconciliation.** The worker loads the property registry and starts
    a reservation task for each property. For Mews, the worker runs financial
@@ -127,9 +163,20 @@ While the tab is visible, the dashboard checks for updated results every
    checkpoint.
 5. **Apply provider events.** Webhooks and the Mews WebSocket listener queue
    record identifiers. The worker fetches the affected records from the provider
-   and updates PostgreSQL. Failed fetches are rescheduled. Pending events mark
-   coverage incomplete. Scheduled reconciliation also runs when there are no
-   events.
+   and updates PostgreSQL. Notifications for the same record that are ready
+   together use one provider fetch. The worker compares normalized records
+   before changing the published revision. Failed fetches are rescheduled.
+   Pending events mark coverage incomplete. Scheduled reconciliation also runs
+   when there are no events.
+
+The dashboard opens an authenticated WebSocket on
+`/hotels/{hotel_id}/dashboard/live?snapshot_date=YYYY-MM-DD`. It sends an
+opaque cache revision after a change is published to PostgreSQL. The browser
+then reloads the report through the dashboard HTTP API. A connected dashboard
+also checks periodically for freshness and retries while data is warming.
+If the socket drops, HTTP refresh continues during reconnects. The frontend
+reverse proxy must forward WebSocket upgrades on the same `/api` path it
+uses for HTTP.
 
 ## Configure provider events
 
@@ -140,7 +187,8 @@ each Mews property. At the public webhook ingress, verify the Mews URL token,
 strip any client-supplied `X-PMS-Webhook-Secret`, and forward the configured
 secret in that header to `POST /webhooks/mews`. Use a shared forwarding secret
 if a single Mews integration serves multiple properties through that ingress.
-Keep URL tokens out of access logs. Set `PMS_MEWS_WEBSOCKET=0` when using General Webhooks.
+Keep URL tokens out of access logs. General Webhooks and the Mews WebSocket
+can feed the same worker. Set `PMS_MEWS_WEBSOCKET=0` for webhook-only event delivery.
 
 After the HTTPS endpoint is reachable, register [Cloudbeds subscriptions](https://developers.cloudbeds.com/docs/webhooks-1)
 from the backend directory:
@@ -149,7 +197,18 @@ from the backend directory:
 python register_cloudbeds_webhooks.py PROPERTY_ID https://API_HOST/webhooks/cloudbeds
 ```
 
-The command uses the configured property token and webhook secret. For an
+The command uses the configured property token and webhook secret. It reports
+failures per event, then checks Cloudbeds for the subscriptions at that URL.
+To check existing subscriptions without changing them, run:
+
+```powershell
+python register_cloudbeds_webhooks.py PROPERTY_ID --check
+```
+
+Add the public receiver URL after `PROPERTY_ID` to check only that destination.
+The subscription list confirms registration. Verify delivery separately with a
+test reservation change and check that the worker refreshes the record.
+For an
 existing unauthenticated subscription, remove the old subscription through
 Cloudbeds before registering its authenticated replacement. Use `--event
 OBJECT/ACTION` repeatedly to select a subset when scopes vary by property.
@@ -158,6 +217,36 @@ Successful delivery queues a refresh request containing only routing and record
 identifiers. The worker fetches the authoritative record. Deliveries with a
 provider event version are deduplicated for a short window. Mews events without
 a version are coalesced within each webhook packet.
+
+## Production security
+
+Set `APP_ENV=production`, `FRONTEND_ORIGIN` to the exact HTTPS frontend origin,
+and `API_ALLOWED_HOSTS` to the API hostnames the deployment accepts. Production
+uses secure session cookies and disables the interactive API documentation.
+Serve the frontend and its `/api` proxy over HTTPS. Preserve the browser
+`Origin` header and forward WebSocket upgrades. Never trust forwarded client
+addresses from untrusted proxies. The built frontend includes a Content
+Security Policy. Configure `X-Frame-Options: DENY`,
+`X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer` on the
+static host as well.
+
+Set `ADMIN_EMAILS` to a comma-separated list of approved administrator emails
+for manual full PMS syncs. Each administrator still needs access to the selected
+property. Ordinary users can continue to request a night's availability for
+properties they can access. Rate limits are per API process. For deployments
+with multiple replicas, add shared limits at the ingress.
+
+Keep provider keys and database credentials in server environment variables
+or a secret manager. Never put credentials in Vite's public `VITE_` variables.
+Apply the schema and migrations using a separate schema owner, then run
+[database/runtime_role.sql](../database/runtime_role.sql) in each app database
+to grant the application role its runtime privileges. Production PostgreSQL
+connections use `sslmode=verify-full`. Set `PGSSLROOTCERT` or the connection's
+`sslrootcert` when the database CA is outside the system trust store.
+
+Use a separate scratch database connection in `PMS_TEST_DATABASE_URL` for
+database integration tests. The fixture creates and drops schemas, which the
+application role cannot do.
 
 ## Deploy to Azure
 
@@ -225,8 +314,10 @@ History starts when the worker runs. Configure `PMS_DAILY_HISTORY_DAYS` to chang
 the default 365-day retention. The table stores property-scoped totals with
 capture timestamps. It excludes reservation samples and guest or transaction IDs.
 The same property authorization applies to historical reads.
-Apply `postgres_cache.sql` to the PMS database before deployment if the runtime
-role cannot create tables.
+The API and worker initialize the PMS schema at startup. When the runtime role
+cannot create tables, set `PMS_MIGRATION_DATABASE_URL` to a schema owner for the
+same database and schema. See [PMS architecture](PMS_ARCHITECTURE.md) for rollout
+and event retention settings.
 - `POST /hotels/{hotel_id}/chat` uses property-scoped tools. Date ranges use an
   inclusive start and exclusive end in the property time zone. Exact lookups
   accept a user-supplied `Reservation ID ...` or `Guest ID ...`, mapped to an
@@ -236,6 +327,11 @@ role cannot create tables.
   the saved PostgreSQL data. The worker publishes revision-bound daily summaries
   for reuse by chat and dashboard processes. Questions that need interpretation
   or document search use the model workflow.
+  Clear policy questions and standalone requests for similar booking profiles
+  retrieve property-scoped pgvector excerpts before a single model call.
+  Identical redacted queries reuse their embeddings for up to five minutes.
+  Retrieval checks corpus expiry on every request. If generation fails after
+  retrieval, chat can show the retrieved excerpts.
 
 Each dataset's status distinguishes a published snapshot (`available`) from
 one inside the freshness window with no recorded error or pending events

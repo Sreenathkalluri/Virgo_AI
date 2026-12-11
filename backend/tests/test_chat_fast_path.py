@@ -89,7 +89,9 @@ class ChatFastPathTests(PostgresTestCase):
     def test_cold_revenue_does_not_call_provider_or_model(self):
         with patch("orchestrator.run_chat") as model, patch.object(self.cache, "adapter") as provider:
             response = self.ask("How much revenue on 2026-11-24?")
-        self.assertIn("unavailable", response.json()["answer"])
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["data_status"]["calculate_revenue"],
+                         {"available": False, "complete": False, "error": "cache_warming"})
         model.assert_not_called()
         provider.assert_not_called()
 

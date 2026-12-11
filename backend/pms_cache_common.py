@@ -16,6 +16,6 @@ def encode(record):
 
 
 def supports_incremental(prop, entity):
-    return entity == "reservations" or (
-        prop.provider == "mews" and entity in {"guests", "payments", "financial_transactions"}
-    )
+    from pms_adapters import ADAPTERS
+
+    return entity in ADAPTERS[prop.provider].incremental_resources

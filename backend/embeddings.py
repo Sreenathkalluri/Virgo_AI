@@ -1,14 +1,18 @@
 """OpenAI embeddings adapter shared by indexing and question retrieval."""
 import json
 import math
-import os
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
 from fastapi import HTTPException
 
-MODEL = "text-embedding-3-small"
-DIMENSIONS = 1536
+from chat_latency import provider_timeout
+from runtime_config import embedding_api_key, open_provider_request as urlopen, provider_base_url
+
+from operational_settings import operational_settings
+
+MODEL = operational_settings().EMBEDDING_MODEL
+DIMENSIONS = operational_settings().EMBEDDING_DIMENSIONS
 BATCH_SIZE = 64
 
 
@@ -22,15 +26,18 @@ class EmbeddingResult:
 
 class OpenAIEmbeddings:
     # Keep the existing encode(...).tolist() contract without a local ML dependency.
-    def encode(self, texts, normalize_embeddings=True):
+    def encode(self, texts, normalize_embeddings=True, *, timeout=90):
         single = isinstance(texts, str)
         inputs = [texts] if single else list(texts)
         if not inputs or any(not isinstance(t, str) or not t.strip() for t in inputs):
             raise ValueError("Embedding input must be non-empty text.")
-        key = os.getenv("EMBEDDING_API_KEY") or os.getenv("LLM_API_KEY")
+        key = embedding_api_key()
         if not key:
             raise HTTPException(503, "Embedding API key is not configured.")
-        base = os.getenv("EMBEDDING_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+        try:
+            base = provider_base_url("EMBEDDING_BASE_URL", "https://api.openai.com/v1")
+        except ValueError:
+            raise HTTPException(503, "The embedding provider URL is invalid.") from None
         vectors = []
         for offset in range(0, len(inputs), BATCH_SIZE):
             batch = inputs[offset:offset + BATCH_SIZE]
@@ -45,7 +52,7 @@ class OpenAIEmbeddings:
                 method="POST",
             )
             try:
-                with urlopen(request, timeout=90) as response:
+                with urlopen(request, timeout=provider_timeout(timeout)) as response:
                     result = json.load(response)
             except HTTPError as exc:
                 status = exc.code

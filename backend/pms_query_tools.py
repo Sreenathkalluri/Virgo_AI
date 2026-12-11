@@ -35,7 +35,7 @@ TOOLS = {
     "get_guest_information": (RecordQuery, "Check a guest alias and report linked booking count without guest identifiers."),
     "get_occupancy": (DateRange, "Calculate booked occupancy across configured physical rooms."),
     "get_operational_occupancy": (DateRange, "For the current Cloudbeds property date, compare housekeeping-reported occupied rooms with guests and reservations still marked checked in. Use exactly one day."),
-    "get_cloudbeds_dashboard": (DateRange, "Read the Cloudbeds-reported summary for the current date in the property's timezone. Use exactly one day."),
+    "get_cloudbeds_dashboard": (DateRange, "Read the provider-reported daily summary for the current date in the property's timezone. Use exactly one day."),
     "get_room_availability": (DateRange, "Calculate unbooked configured rooms. This is not sellable inventory."),
     "calculate_revenue": (DateRange, "Calculate provider-specific revenue by currency. End date is exclusive."),
     "get_payment_summary": (DateRange, "Summarize provider payment amounts by currency. End date is exclusive."),
