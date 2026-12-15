@@ -1,5 +1,6 @@
 """Render retrieved metrics when model synthesis exceeds its time budget."""
 from pms_privacy import redact
+from chat_daily_metrics import booking_order_answer
 from chat_financial_answer import financial_answer, report_period
 
 FIELDS = {
@@ -34,6 +35,8 @@ def partial_answer(trace, *, empty="I couldn’t complete that request. Ask for 
             if type(value) in (int, float):
                 note = f" · {caveat}" if caveat else ""
                 lines.append(f"- {label}{period}: **{value:,}{suffix}**{note}")
+        elif name == "get_booking_by_creation_time":
+            lines.append(booking_order_answer(start, end, result))
         elif name in {"calculate_revenue", "get_payment_summary"} and isinstance(result.get("totals"), dict):
             label = "Revenue" if name == "calculate_revenue" else "Payments"
             lines.append(financial_answer(label, start, end, result))

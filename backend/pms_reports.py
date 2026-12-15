@@ -11,6 +11,42 @@ from pms_metrics import money_per_night
 
 
 class PMSReports:
+    def booking_by_creation_time(self, _name, query):
+        meta, pages = self.covered("reservations", query)
+        selected = None
+        selected_at = None
+        ties = 0
+        missing = 0
+        for page in pages:
+            for row in page:
+                created = row.get("created_at")
+                try:
+                    parsed = datetime.fromisoformat(created)
+                    if parsed.utcoffset() is None:
+                        raise ValueError("Timestamp has no timezone")
+                    local = parsed.astimezone(self.prop.timezone)
+                except (TypeError, ValueError, OverflowError):
+                    missing += 1
+                    continue
+                if not query.start <= local.date() < query.end:
+                    continue
+                if parsed == selected:
+                    ties += 1
+                    continue
+                if selected is None or (parsed < selected if query.order == "earliest" else parsed > selected):
+                    selected = parsed
+                    selected_at = local
+                    ties = 1
+                    details = {field: row.get(field) for field in ("status", "start", "end")}
+        booking = None
+        if selected_at is not None:
+            booking = {"created_at": selected_at.isoformat(), "matches_at_timestamp": ties}
+            if ties == 1:
+                booking.update(details)
+        return {"booking": booking, "order": query.order,
+                "data": {**meta, "complete": False, "scope": "reservations_in_cached_stay_coverage",
+                         "records_without_creation_date": missing}}
+
     def find_booked_night(self, through):
         """Find a verifiable occupied night from the cached Cloudbeds stays."""
         if not self.prop.room_ids:
@@ -78,6 +114,8 @@ class PMSReports:
                 details = {**meta, "complete": False, "scope": "reservations_in_cached_stay_coverage",
                            "records_without_creation_date": missing}
                 return {**{field: totals[field] for field in ("count", "by_date", "by_status")}, "data": details}
+            if self.defer_daily:
+                raise PMSError("summary_refresh_pending")
         occupancy_key = (key, revision, summary_id) if key and daily_occupancy else None
         if occupancy_key is not None:
             totals = self.cache.query_summary(occupancy_key) or saved_current
@@ -85,14 +123,18 @@ class PMSReports:
                 if self.warm_daily and saved_current is None:
                     self.cache.save_daily_query_summary(key, summary_id, revision, totals)
                 return {**totals, "data": meta}
+            if self.defer_daily:
+                raise PMSError("summary_refresh_pending")
         nightly_key = (key, revision, start, end, "nightly_occupancy") if key and nightly_occupancy else None
         if nightly_key is not None and (totals := self.cache.query_summary(nightly_key)) is not None:
             return {**totals, "data": meta}
         movement_key = (key, revision, start, end) if key and (daily_movement or dashboard_movements) else None
         cached = self.cache.query_summary(movement_key) if movement_key is not None else None
         if key and daily_summary and (cached is None or "count" not in cached):
-            use_background = (self.allow_stale and self.cache.background_reads and not self.warm_daily
-                              and query.start == datetime.now(self.prop.timezone).date())
+            use_background = self.defer_daily or (
+                self.allow_stale and self.cache.background_reads and not self.warm_daily
+                and query.start == datetime.now(self.prop.timezone).date()
+            )
             if saved_current:
                 cached = saved_current
             elif use_background and (cached is None or dashboard_movements):
@@ -229,7 +271,8 @@ class PMSReports:
         payments = name == "get_payment_summary"
         entity = "payments" if payments else "financial_transactions"
         start, end = query.start.isoformat(), query.end.isoformat()
-        use_summary = self.dashboard and (query.end - query.start).days == 1
+        # Only reports without configured-room ratios can share the dashboard summary.
+        use_summary = (self.dashboard or payments or not self.prop.room_ids) and (query.end - query.start).days == 1
         meta, pages = self.covered(entity, query, include_revision=use_summary,
                                    summary_day=start if use_summary else None)
         revision = meta.pop("_revision", None)
@@ -244,6 +287,8 @@ class PMSReports:
                 if self.warm_daily and saved_current is None:
                     self.cache.save_daily_query_summary(key, start, revision, cached)
                 return {**cached, "data": meta}
+            if self.defer_daily:
+                raise PMSError("summary_refresh_pending")
         source = adapter_type(self.prop.provider)
         report_fact = source.financial_fact
         totals = Counter()

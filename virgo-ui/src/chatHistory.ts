@@ -1,4 +1,16 @@
-export type Message = { role: 'user' | 'assistant'; text: string; sentAt: string };
+export type CustomerDetails = {
+  status: 'available' | 'not_available' | 'lookup_failed';
+  name?: string | null;
+  email?: string | null;
+  phone?: string | null;
+};
+
+export type Message = {
+  role: 'user' | 'assistant';
+  text: string;
+  sentAt: string;
+  customerDetails?: CustomerDetails;
+};
 
 export type ConversationSummary = {
   id: string;
@@ -17,4 +29,5 @@ export type SavedChatReply = {
   conversation_version: number;
   saved_messages: Message[];
   routed_hotels?: string[] | null;
+  customer_details?: CustomerDetails;
 };

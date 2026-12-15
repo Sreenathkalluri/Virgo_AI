@@ -36,6 +36,7 @@ class OperationalSettings(BaseModel):
     API_SYNC_REQUESTS_PER_MINUTE: int = Field(12, ge=1)
     API_INTEGRATION_REQUESTS_PER_MINUTE: int = Field(12, ge=1)
     API_SESSION_REQUESTS_PER_MINUTE: int = Field(240, ge=1)
+    CHAT_PROVIDER_TIMEOUT_SECONDS: int = Field(30, ge=5, le=90)
     CHAT_MAX_ROUNDS: int = Field(4, ge=1, le=20)
     CHAT_MAX_TOOL_CALLS: int = Field(10, ge=1, le=100)
     EMBEDDING_DIMENSIONS: Literal[1536] = 1536

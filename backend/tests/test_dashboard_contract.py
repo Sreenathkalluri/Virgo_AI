@@ -72,7 +72,7 @@ class DashboardContractTests(TestCase):
         }
         with patch("pms_config.properties", return_value={self.prop.id: self.prop}), \
                 patch("routes.pms.cache") as cache, \
-                patch("routes.pms.perf_counter", side_effect=[0, .001, 0, .006, 0, .002, 0, .003, 0, .004, 0, .005] * 2), \
+                patch("routes.pms.perf_counter", side_effect=[0, .001, 0, .006, 0, .002, 0, .003, 0, .004, 0, .005, 0, .007] * 2), \
                 patch("routes.pms.PMSQueries.execute", side_effect=lambda name, _: query_results[name]):
             cache.return_value.metadata.return_value = {"available": False}
             cache.return_value.cloudbeds_dashboard.return_value = {"status": {"error": "cache_warming"}}
@@ -85,6 +85,7 @@ class DashboardContractTests(TestCase):
         self.assertEqual(current.json()["roomInventory"]["record_count"], 12)
         self.assertEqual(current.json()["retrievalMs"], {
             "reservations": 1, "bookings": 6, "revenue": 2, "payments": 3, "occupancy": 4, "operationalOccupancy": 5,
+            "inventory": 7,
         })
         self.assertEqual(current.headers["Cache-Control"], "no-store")
         self.assertNotIn("private-record-id", current.text)

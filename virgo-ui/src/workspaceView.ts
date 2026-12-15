@@ -7,9 +7,11 @@ export const navigationItems = [
 ] as const;
 
 type ReportSelection = { hotel: string; date: string };
+type PortfolioSelection = { date: string; hotels: string[] | null };
 
 const PAGE_KEY = 'virgo.workspace.page';
 const REPORT_KEY = 'virgo.workspace.report';
+const PORTFOLIO_REPORT_KEY = 'virgo.workspace.portfolio-report';
 
 function read(key: string) {
   try {
@@ -49,4 +51,21 @@ export function readReportSelection(): ReportSelection | null {
 
 export function saveReportSelection(selection: ReportSelection | null) {
   write(REPORT_KEY, selection === null ? null : JSON.stringify(selection));
+}
+
+export function readPortfolioSelection(account: string): PortfolioSelection | null {
+  try {
+    const saved = JSON.parse(read(PORTFOLIO_REPORT_KEY) ?? 'null');
+    if (saved?.account !== account || typeof saved.date !== 'string'
+      || !/^\d{4}-\d{2}-\d{2}$/.test(saved.date) || !Number.isFinite(Date.parse(saved.date))) return null;
+    const hotels = saved.hotels;
+    if (hotels !== null && (!Array.isArray(hotels) || hotels.some(id => typeof id !== 'string'))) return null;
+    return { date: saved.date, hotels };
+  } catch {
+    return null;
+  }
+}
+
+export function savePortfolioSelection(account: string, selection: PortfolioSelection | null) {
+  write(PORTFOLIO_REPORT_KEY, selection === null ? null : JSON.stringify({ account, ...selection }));
 }

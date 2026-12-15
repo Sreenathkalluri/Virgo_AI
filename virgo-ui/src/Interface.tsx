@@ -3,12 +3,14 @@ import type { AccountProfile } from './AccountViews';
 import type { WorkspacePage } from './workspaceView';
 import ReportDatePicker from './ReportDatePicker';
 import PortfolioDashboard from './PortfolioDashboard';
+import PortfolioPropertyPicker from './PortfolioPropertyPicker';
+import PmsStatusNotice from './PmsStatusNotice';
 import AnswerContent from './AnswerContent';
 import AnimatedNumber from './AnimatedNumber';
 import OccupancyPacing from './OccupancyPacing';
 import type { PacingReport } from './OccupancyPacing';
 import WorkspaceNavigation, { Brand, NavigationIcon, VirgoMark } from './WorkspaceNavigation';
-import { navigationItems, readReportSelection, readWorkspacePage, saveReportSelection, saveWorkspacePage } from './workspaceView';
+import { navigationItems, readReportSelection, readWorkspacePage, savePortfolioSelection, saveReportSelection, saveWorkspacePage } from './workspaceView';
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { CSSProperties, FormEvent, ReactNode } from 'react';
 
@@ -487,9 +489,9 @@ function DashboardView({ data, loading, date, provider, source, guestName, dateC
   const waitingSections = pendingSections.filter(section =>
     !savedSections.includes(section) && !archivedSections.includes(section));
   const watchItems = [
-    rateLimited ? { title: 'PMS updates delayed', detail: `${provider} is temporarily limiting updates.` } : null,
-    savedSections.length ? { title: 'Showing saved figures', detail: pendingListFormat.format(savedSections) } : null,
-    waitingSections.length ? { title: 'Waiting for a PMS update', detail: pendingListFormat.format(waitingSections) } : null,
+    rateLimited ? { title: 'PMS updates delayed', detail: `${provider} is temporarily limiting updates.`, tone: 'watch' } : null,
+    savedSections.length ? { title: 'Showing saved figures', detail: pendingListFormat.format(savedSections), tone: 'saved' } : null,
+    waitingSections.length ? { title: 'Waiting for a PMS update', detail: pendingListFormat.format(waitingSections), tone: 'watch' } : null,
   ].filter(item => item != null);
   const hasAvailabilityDetail = Boolean(data?.mews_metrics);
   const activities: ChartItem[] = data ? [
@@ -508,6 +510,8 @@ function DashboardView({ data, loading, date, provider, source, guestName, dateC
     { label: 'Scheduled departures', icon: '↑', detail: 'Expected check-outs', value: data?.departuresToday },
   ];
   const revenue = data?.financial?.revenue;
+  const occupancy = data?.kpis.occupancyToday;
+  const reservationStatuses = Object.entries(data?.reservationActivity?.byStatus ?? {}).sort((a, b) => b[1] - a[1]);
   const mewsRevenue = revenue?.basis === 'consumed_net_order_items';
   const roomRevenueAmounts = Object.entries(revenue?.roomRevenue ?? {}).map(([currency, amount]) =>
     new Intl.NumberFormat(undefined, { style: 'currency', currency }).format(Number(amount))
@@ -515,7 +519,7 @@ function DashboardView({ data, loading, date, provider, source, guestName, dateC
   const revenueDetail = revenue?.totals == null ? 'Awaiting revenue data'
     : mewsRevenue ? revenue.status.fresh && revenue.status.complete ? undefined : 'Saved Mews order-item totals'
       : revenue.status.fresh ? 'Posted transactions' : 'Saved posted transactions';
-  return <section className="dashboard property-briefing">
+  return <section className="dashboard briefing-layout property-briefing">
     <div className="page-heading"><div><h1>{provider} · {date === data?.reportingToday ? "Today's briefing" : 'Hotel briefing'}</h1><p>{period.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}</p></div>{dateControl}</div>
     {date === data?.reportingToday && data.kpis.occupancyToday != null && !loading && <p className="briefing-summary">
       {guestName && `Hi, ${guestName}. `}You're at <AnimatedNumber value={data.kpis.occupancyToday} format={value => displayNumber(value) + "%"}/> tonight{watchItems.length > 0
@@ -526,24 +530,27 @@ function DashboardView({ data, loading, date, provider, source, guestName, dateC
     {!loading && data && <div className="dashboard-report">{data.dataStatus ? <>
       {findBookedNight && data.kpis.occupancyToday === 0 && <BookedNightButton key={date} find={findBookedNight}/>}
       <div className="metric-grid dashboard-summary-grid briefing-metrics">
-        <MetricCard source={periodSource} retrievalMs={data.retrievalMs?.occupancy} kind="occupancy" label="Booked occupancy" value={data.kpis.occupancyToday} detail={occupancyRefreshing ? occupancyWaitingDetail : 'Selected night'} suffix="%"/>
-        <MetricCard source={periodSource} kind="booked" label="Booked rooms" value={data.kpis.roomsOccupied} detail={occupancyRefreshing ? occupancyWaitingDetail : data.occupancyScope || 'Selected night'}/>
-        <MetricCard source={periodSource} kind="unbooked" label="Unbooked rooms" value={data.kpis.roomsAvailable} detail={occupancyRefreshing ? occupancyWaitingDetail : 'Selected night'}/>
+        <MetricCard source={source} retrievalMs={data.retrievalMs?.occupancy} kind="occupancy" label="Booked occupancy" value={data.kpis.occupancyToday} detail={occupancyRefreshing ? occupancyWaitingDetail : 'Selected night'} suffix="%"/>
+        <MetricCard source={source} kind="booked" label="Booked rooms" value={data.kpis.roomsOccupied} detail={occupancyRefreshing ? occupancyWaitingDetail : data.occupancyScope || 'Selected night'}/>
+        <MetricCard source={source} kind="unbooked" label="Unbooked rooms" value={data.kpis.roomsAvailable} detail={occupancyRefreshing ? occupancyWaitingDetail : 'Selected night'}/>
         {data.isFuture
-          ? <MetricCard source={periodSource} kind="bookings" label="New bookings" value={data.bookingActivity?.count} detail="Created on this date"/>
+          ? <MetricCard source={source} kind="bookings" label="New bookings" value={data.bookingActivity?.count} detail="Created on this date"/>
           : <MetricCard kind="money" label={mewsRevenue ? 'Net order-item revenue' : date === data.reportingToday ? 'Revenue today' : 'Daily revenue'}
-              source={mewsRevenue ? undefined : periodSource}
+              source={mewsRevenue ? undefined : source}
               totals={revenue?.totals} value={revenue?.totals && Object.keys(revenue.totals).length === 0 ? 'No entries' : null}
               detail={revenueDetail} retrievalMs={data.retrievalMs?.revenue}
               secondaryDetail={mewsRevenue && roomRevenueAmounts.length ? `Room revenue ${roomRevenueAmounts.join(' · ')}` : undefined}/>}
-        <MetricCard source={periodSource} kind="arrivals" label="Arrivals" value={data.arrivalsToday} detail={data.arrivalsToday == null && reservationsRefreshing ? 'Syncing reservations' : 'Scheduled'}/>
-        <MetricCard source={periodSource} kind="departures" label="Departures" value={data.departuresToday} detail={data.departuresToday == null && reservationsRefreshing ? 'Syncing reservations' : 'Scheduled'}/>
+        <MetricCard source={source} kind="arrivals" label="Arrivals" value={data.arrivalsToday} detail={data.arrivalsToday == null && reservationsRefreshing ? 'Syncing reservations' : 'Scheduled'}/>
+        <MetricCard source={source} kind="departures" label="Departures" value={data.departuresToday} detail={data.departuresToday == null && reservationsRefreshing ? 'Syncing reservations' : 'Scheduled'}/>
       </div>
       <div className="briefing-panels">
         <section className="panel briefing-watch">
           <div className="panel-heading"><h2>{date === data.reportingToday ? 'Needs you today' : 'Report watch'}</h2><p>{watchItems.length} {watchItems.length === 1 ? 'item' : 'items'}</p></div>
           {watchItems.length ? <ul className="briefing-watch-list" role="status">
-            {watchItems.map(({ title, detail }) => <li key={title}><span className="briefing-badge">Watch</span><h3>{title}</h3><p>{detail}</p></li>)}
+            {watchItems.map(({ title, detail, tone }) => <li key={title} data-tone={tone}>
+              <span className="briefing-badge">{tone === 'saved' ? 'Saved data' : 'Watch'}</span>
+              <h3>{title}</h3><p>{detail}</p>
+            </li>)}
           </ul> : <p className="briefing-watch-empty">No PMS updates need attention for this report.</p>}
           {archivedSections.length > 0 && <p className="panel-footnote">Using archived figures for {pendingListFormat.format(archivedSections)}.</p>}
         </section>
@@ -554,51 +561,76 @@ function DashboardView({ data, loading, date, provider, source, guestName, dateC
             {bookingActivity.map(({ label, icon, detail, value }) => <li key={label}>
               <span className="briefing-activity-icon" aria-hidden="true">{icon}</span>
               <div><strong>{label}</strong><p>{detail}</p></div>
-              <span className="briefing-activity-count">{value == null ? 'Unavailable' : displayNumber(value)}</span>
+              <span className="briefing-activity-count" aria-label={value == null ? 'Unavailable' : undefined}>{value == null ? '—' : displayNumber(value)}</span>
             </li>)}
           </ul>
         </section>
       </div>
-      <div className="dashboard-grid">
-      {data.reservationActivity && <section className="panel">
-        <div className="panel-heading"><div><h2>Reservations for the selected night</h2>
-          <p>{data.reservationActivity.total == null ? "Reservation data unavailable" : `${data.reservationActivity.total} reservations overlap this night${data.occupancyScope ? " across the property" : ""}`}</p></div>
-          {data.reservationActivity.total != null && <RetrievalTime milliseconds={data.retrievalMs?.reservations}/>}
-        </div>
-        {Object.keys(data.reservationActivity.byStatus).length > 0 && <RecordBars label="Reservations by status" items={
-          Object.entries(data.reservationActivity.byStatus).map(([status, count]) => ({ label: status.replaceAll("_", " "), value: count, tone: "bookings" }))
-        }/>}
-        {data.reservationActivity.averageStayNights != null && <p>Average scheduled stay: {data.reservationActivity.averageStayNights} nights</p>}
-      </section>}
-      <section className="panel occupancy-panel">
-        <div className="panel-heading"><div><h2>Booked occupancy</h2><p>{data.occupancyBasis ? data.occupancyScope ? `Confirmed bookings as a share of usable rooms in ${data.occupancyScope}` : "Confirmed bookings as a share of usable accommodation" : "Share of configured rooms booked for the selected night"}</p></div>
-          {data.kpis.occupancyToday != null && <RetrievalTime milliseconds={data.retrievalMs?.occupancy}/>}
-        </div>
-        <OccupancyGauge value={data.kpis.occupancyToday}/>
-        {data.roomInventory && <div className="occupancy-details">
-          <span>{data.roomInventory.active_rooms_reported == null ? "PMS room resources" : "Active PMS rooms"}</span>
-          <strong>{displayNumber(data.roomInventory.active_rooms_reported ?? data.roomInventory.record_count)}</strong>
-        </div>}
-        <ul>{Object.entries(data.dataStatus).map(([name, status]) => <li key={name}>
-          {name[0].toUpperCase() + name.slice(1)} &middot; {refreshStatus(status)}
-        </li>)}</ul>
-      </section>
+      <div className="briefing-panels briefing-details">
+        <section className="panel briefing-availability">
+          <div className="panel-heading"><h2>Room availability</h2><p>Selected night</p></div>
+          <div className="briefing-availability-meter">
+            <div><span>Booked occupancy</span>
+              <strong>{occupancy == null ? 'Unavailable' : displayNumber(occupancy) + '%'}</strong>
+            </div>
+            {occupancy != null && <div className="bar-rail" aria-hidden="true">
+              <span style={{ width: `${Math.max(0, Math.min(100, occupancy))}%` }}/>
+            </div>}
+          </div>
+          <dl className="briefing-room-counts">
+            <div><dt>Booked rooms</dt><dd>{displayNumber(data.kpis.roomsOccupied)}</dd></div>
+            <div><dt>Unbooked rooms</dt><dd>{displayNumber(data.kpis.roomsAvailable)}</dd></div>
+            {data.roomInventory && <div>
+              <dt>{data.roomInventory.active_rooms_reported == null ? 'PMS room resources' : 'Active PMS rooms'}</dt>
+              <dd>{displayNumber(data.roomInventory.active_rooms_reported ?? data.roomInventory.record_count)}</dd>
+            </div>}
+          </dl>
+          <details className="briefing-data-details">
+            <summary>Occupancy and sync details</summary>
+            <p className="panel-footnote">{data.occupancyBasis
+              ? `Confirmed bookings as a share of usable accommodation${data.occupancyScope ? ` in ${data.occupancyScope}` : ''}`
+              : 'Share of configured rooms booked for the selected night'}</p>
+            <ul>{Object.entries(data.dataStatus).map(([name, status]) => <li key={name}>
+              {name[0].toUpperCase() + name.slice(1)} &middot; {refreshStatus(status)}
+            </li>)}</ul>
+          </details>
+        </section>
+        <section className="panel briefing-reservations">
+          <div className="panel-heading"><h2>Reservations</h2>
+            <p>{data.reservationActivity?.total == null ? 'Selected night' : `${displayNumber(data.reservationActivity.total)} for the selected night`}</p>
+          </div>
+          {reservationStatuses.length > 0 ? <table className="briefing-reservation-table">
+            <thead><tr><th scope="col">Status</th><th scope="col" data-align="right">Count</th></tr></thead>
+            <tbody>{reservationStatuses.map(([status, count]) => <tr key={status}>
+              <th scope="row">{status.replaceAll('_', ' ')}</th><td data-align="right">{displayNumber(count)}</td>
+            </tr>)}</tbody>
+          </table> : <p className="panel-footnote">{data.reservationActivity?.total === 0
+            ? 'No reservations for the selected night.' : 'Reservation status details are unavailable.'}</p>}
+          {data.reservationActivity?.averageStayNights != null &&
+            <p className="panel-footnote">Average scheduled stay {data.reservationActivity.averageStayNights} nights</p>}
+          {data.reservationActivity?.total != null && <RetrievalTime milliseconds={data.retrievalMs?.reservations}/>}
+        </section>
+        <section className="panel briefing-finance">
+          <div className="panel-heading"><h2>Financial activity</h2><p>Selected date</p></div>
+          {data.isFuture ? <p className="panel-footnote">Posted figures are available through today.</p> :
+            !Object.keys(data.financial ?? {}).length ? <p className="panel-footnote">Financial figures are unavailable.</p> :
+            <ul className="briefing-finance-list">
+              {Object.entries(data.financial ?? {}).map(([label, result]) => <li key={label}>
+                <strong>{label === 'revenue' ? 'Revenue' : 'Payments'}</strong>
+                <div className="briefing-finance-amount">{result.totals == null ? 'Unavailable' : !Object.keys(result.totals).length ? 'No transactions' :
+                  Object.entries(result.totals).map(([currency, amount]) => <span key={currency}>
+                    <AnimatedNumber value={Number(amount)} format={value => new Intl.NumberFormat(undefined, { style: 'currency', currency }).format(value)}/>
+                  </span>)}</div>
+                {result.totals != null && !result.status.fresh && <p className="panel-footnote">Last synced figures</p>}
+                {result.totals == null && <p className="panel-footnote">{result.status.error === 'provider_rate_limited'
+                  ? 'PMS rate limit. Sync will retry.' : result.status.error?.replaceAll('_', ' ') ?? 'Awaiting a fresh financial sync'}</p>}
+                {result.totals != null && <RetrievalTime milliseconds={data.retrievalMs?.[label]}/>}
+              </li>)}
+            </ul>}
+        </section>
       </div>
       {data.cloudbedsDashboard && <CloudbedsDashboardPanel report={data.cloudbedsDashboard}/>}
       {data.operationalOccupancy && <OperationalOccupancyPanel report={data.operationalOccupancy} retrievalMs={data.retrievalMs?.operationalOccupancy}/>}
-
-      {data.isFuture ? <p className="panel-footnote">Posted revenue and payments are available for property dates through today.</p> :
-       data.financial && <div className="dashboard-grid">{Object.entries(data.financial).map(([label, result]) => <section className="panel" key={label}>
-        <div className="panel-heading"><div><h2>{label === "revenue" ? "Revenue" : "Payments"}</h2><p>Selected reporting date</p></div>
-          {result.totals != null && <RetrievalTime milliseconds={data.retrievalMs?.[label]}/>}
-        </div>
-        {result.totals != null && !result.status.fresh && <p>Last synced figures (refresh pending)</p>}
-        {result.totals == null ? <p>{result.status.error === 'provider_rate_limited' ? 'The provider is limiting requests. Financial sync will retry.' : result.status.error?.replaceAll("_", " ") ?? "Awaiting a fresh financial sync"}</p>
-          : Object.keys(result.totals).length === 0 ? <p>No matching transactions</p>
-          : <ul className="financial-totals">{Object.entries(result.totals).map(([currency, amount]) => <li key={currency}>
-            <AnimatedNumber value={Number(amount)} format={value => new Intl.NumberFormat(undefined, { style: "currency", currency }).format(value)}/>
-          </li>)}</ul>}
-      </section>)}</div>}
       {data.isFuture && <aside className="dashboard-sync-status" aria-label="Report status">
         <p>Reservations and room counts for this future date can still change.</p>
       </aside>}
@@ -669,6 +701,15 @@ export default function Interface() {
   const pacingKey = JSON.stringify([user, hotel, date]);
   const lastReportScope = useRef('');
   const [refreshing, setRefreshing] = useState(false);
+  const [manualDashboardRefresh, setManualDashboardRefresh] = useState(false);
+  const [dismissedDashboardNotice, setDismissedDashboardNotice] = useState<string>();
+  const dashboardFetching = loading || manualDashboardRefresh && refreshing || availabilityFeedback === 'requesting';
+  const dashboardWaiting = availabilityFeedback === 'queued' || availabilityFeedback === 'rate_limited'
+    || data?.availabilitySync === 'queued' || data?.availabilitySync === 'rate_limited'
+    || Boolean(data && dashboardPendingSections(data).length);
+  const dashboardNoticeKey = JSON.stringify([hotel, date, dashboardFetching]);
+  const showDashboardNotice = page === 'Dashboards' && Boolean(hotel)
+    && (dashboardFetching || dashboardWaiting) && dismissedDashboardNotice !== dashboardNoticeKey;
   const selectedProperty = hotels.find(property => property.id === hotel);
   const hotelLabel = selectedProperty?.property_name || selectedProperty?.name || 'Your hotel';
   const workspace = useRef<HTMLDivElement>(null);
@@ -865,6 +906,7 @@ export default function Interface() {
     }
     setDashboardError('');
     setAvailabilityFeedback(undefined);
+    setManualDashboardRefresh(false);
     let refresh: number | undefined;
     let inFlight = false;
     let queued = false;
@@ -956,10 +998,16 @@ export default function Interface() {
         if (!controller.signal.aborted) setAvailabilityFeedback('failed');
       } finally {
         requestingAvailability = false;
-        if (!controller.signal.aborted) void loadDashboard();
+        if (!controller.signal.aborted) await loadDashboard();
       }
     }
-    refreshDashboard.current = () => void refreshSelectedReport();
+    refreshDashboard.current = () => {
+      setDismissedDashboardNotice(undefined);
+      setManualDashboardRefresh(true);
+      void refreshSelectedReport().finally(() => {
+        if (!controller.signal.aborted) setManualDashboardRefresh(false);
+      });
+    };
     return () => {
       controller.abort();
       window.clearTimeout(refresh);
@@ -1040,7 +1088,11 @@ export default function Interface() {
           saveReportSelection({ hotel: routedHotel, date: reportingDate });
         }
       }
-      setMessages([...(result.routed_hotels?.length ? [] : previous), ...result.saved_messages]);
+      const savedMessages = result.saved_messages.map(message =>
+        message.role === 'assistant' && result.customer_details
+          ? { ...message, customerDetails: result.customer_details }
+          : message);
+      setMessages([...(result.routed_hotels?.length ? [] : previous), ...savedMessages]);
     } catch (error) {
       if (controller.signal.aborted) return;
       setMessages(previous);
@@ -1233,6 +1285,7 @@ export default function Interface() {
     try {
       await api('/auth/logout', {});
       saveReportSelection(null);
+      savePortfolioSelection(user, null);
       setUser(''); setAccount(undefined); startChat(); setHistoryOpen(false); setData(null);
     } catch (event) {
       setError((event as Error).message);
@@ -1354,46 +1407,29 @@ export default function Interface() {
             </>}
         </WorkspaceNavigation>
         {error && <div className="error banner" role="alert">{error}</div>}
-        {page === 'Dashboards' && availabilityFeedback &&
+        {showDashboardNotice && <PmsStatusNotice fetching={dashboardFetching}
+          message={dashboardFetching ? data && !loading ? 'Showing the last loaded report during refresh.'
+            : 'Loading the report for the selected date.'
+            : availabilityFeedback === 'rate_limited' || data?.availabilitySync === 'rate_limited'
+              ? 'The PMS is limiting requests. Virgo will check again automatically.'
+              : 'Some figures are still syncing. Virgo will check again automatically.'}
+          onDismiss={() => setDismissedDashboardNotice(dashboardNoticeKey)}/>}
+        {page === 'Dashboards' && availabilityFeedback && !showDashboardNotice &&
           <p className="banner availability-sync-notice" role="status">{availabilitySyncLabels[availabilityFeedback]}</p>}
         {page === 'Dashboards' && dashboardError && <div className="error banner" role="status">
           {data ? 'Dashboard refresh failed. Showing the last loaded report while we retry.' : dashboardError}
         </div>}
         {page === 'Chat' ? (
           <div className="chat-shell">
-              {comparingProperties && <section className="portfolio-filters" aria-labelledby="portfolio-properties">
-                <div className="portfolio-filter-heading">
-                  <div>
-                    <h2 id="portfolio-properties">Properties</h2>
-                    <p className="portfolio-filter-meta" aria-live="polite">
-                      {portfolioHotels.length < 2 ? 'Select at least 2'
-                        : `${portfolioHotels.length} selected${hotels.length > 5 ? ' (5 max)' : ''}`}
-                    </p>
-                  </div>
-                  <ReportDatePicker value={portfolioDate} disabled={busy || !hotels.length}
-                    onChange={nextDate => {
-                      if (nextDate !== portfolioDate) updatePortfolio(portfolioHotels, nextDate);
-                    }}/>
-                </div>
-                <fieldset className="portfolio-property-list" disabled={busy}>
-                  <legend className="sr-only">Choose properties for this report</legend>
-                  {hotels.map(item => {
-                    const checked = portfolioHotels.includes(item.id);
-                    const provider = item.integration?.display_name;
-                    return <label key={item.id} className="portfolio-property" data-selected={checked}>
-                      <input name={`chat-property-${item.id}`} type="checkbox" checked={checked} disabled={!checked && portfolioHotels.length >= 5}
-                        onChange={event => updatePortfolio(event.currentTarget.checked
-                          ? [...portfolioHotels, item.id]
-                          : portfolioHotels.filter(id => id !== item.id), portfolioDate)}/>
-                      <span>
-                        <strong>{item.property_name || item.name}</strong>
-                        {provider && <small>{provider}</small>}
-                      </span>
-                    </label>;
-                  })}
-                </fieldset>
-                {conversationId && <p className="portfolio-filter-meta">Changing properties or date starts a new analysis.</p>}
-              </section>}
+              {comparingProperties && <div className="portfolio-filters" aria-label="Analysis filters" role="group">
+                <PortfolioPropertyPicker properties={hotels} selected={portfolioHotels} limit={5} disabled={busy}
+                  hint={portfolioHotels.length < 2 ? 'Select at least 2 to compare' : conversationId ? 'Applying starts a new analysis' : undefined}
+                  onChange={ids => updatePortfolio(ids, portfolioDate)}/>
+                <ReportDatePicker value={portfolioDate} disabled={busy || !hotels.length}
+                  onChange={nextDate => {
+                    if (nextDate !== portfolioDate) updatePortfolio(portfolioHotels, nextDate);
+                  }}/>
+              </div>}
               <section className={`chat ${messages.length ? 'chat-conversation' : 'chat-empty'}`}
                 ref={chatContent} tabIndex={messages.length ? 0 : undefined} aria-label={comparingProperties ? 'Portfolio analysis' : 'Hotel chat'}>
                 {messages.length === 0 && <div className="welcome">
@@ -1420,7 +1456,21 @@ export default function Interface() {
                             <span className="message-label"><VirgoMark/> {comparingProperties ? 'Portfolio answer' : 'Virgo'} · <time dateTime={message.sentAt}>{messageTime.format(new Date(message.sentAt))}</time></span>
                             <button type="button" className="pdf-button" aria-label="Print or save answer as PDF" onClick={event => printAnswer(event.currentTarget)}><NavigationIcon name="Pdf"/>PDF</button>
                           </div>
+                          <header className="answer-print-header">
+                            <span>{comparingProperties ? 'Virgo Portfolio' : 'Virgo'}</span>
+                            {messages[index - 1]?.role === 'user' && <p>{messages[index - 1].text}</p>}
+                          </header>
                           <AnswerContent text={message.text}/>
+                          {message.customerDetails && <section className="chat-customer-details" aria-label="Customer details">
+                            <h3>Customer details</h3>
+                            {message.customerDetails.status === 'available' ? <dl>
+                              {message.customerDetails.name && <div><dt>Name</dt><dd>{message.customerDetails.name}</dd></div>}
+                              {message.customerDetails.email && <div><dt>Email</dt><dd>{message.customerDetails.email}</dd></div>}
+                              {message.customerDetails.phone && <div><dt>Phone</dt><dd>{message.customerDetails.phone}</dd></div>}
+                            </dl> : <p>{message.customerDetails.status === 'lookup_failed'
+                              ? 'The PMS could not return customer details. Try again shortly.'
+                              : 'The PMS has no shareable contact details for this guest.'}</p>}
+                          </section>}
                         </> : <p>{message.text}</p>}
                       </article>
                     ))}
@@ -1450,7 +1500,11 @@ export default function Interface() {
                 </div>
           </div>
         ) : page === 'PortfolioDashboard' ? (
-          <PortfolioDashboard key={user} properties={hotels} initialDate={date}
+          <PortfolioDashboard key={user} account={user} properties={hotels} initialDate={date}
+            onOpenProperty={(id, reportDate) => {
+              changeScope(id, reportDate);
+              navigate('Dashboards');
+            }}
             loadReport={(id, reportDate, signal) =>
               api('/hotels/dashboard', { hotel_id: id, snapshot_date: reportDate }, signal)}
             loadPacing={(id, reportDate, signal) =>

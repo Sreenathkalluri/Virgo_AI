@@ -89,7 +89,8 @@ export default function OccupancyPacing({ report, today, source, loading }: {
             return <g key={date}>
               {occupancy != null && tonight && <circle className="pacing-marker" cx={position(index)} cy={scale(occupancy)} r="5"/>}
               {(tonight || last || index % 2 === 0) && !(index === points.length - 2 && index > 0 && !tonight) &&
-                <text className="pacing-axis" data-today={tonight} x={position(index)} y={plot.bottom + 20} textAnchor={last ? 'end' : 'middle'}>
+                <text className="pacing-axis" data-today={tonight} data-secondary-tick={!tonight && !last && index % 4 !== 0}
+                  x={position(index)} y={plot.bottom + 20} textAnchor={last ? 'end' : 'middle'}>
                   {tonight ? 'Tonight' : dayLabel.format(day)}
                 </text>}
             </g>;

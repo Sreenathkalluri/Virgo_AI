@@ -49,10 +49,12 @@ MONTHS = {name.lower(): index for index, name in enumerate(month_name) if index}
 MONTH_ALIASES = {**MONTHS, **{name.lower(): index for index, name in enumerate(month_abbr) if index}, "sept": 9}
 ISO_DATE = r"\d{4}-\d{2}-\d{2}"
 MONTH = rf"(?:{'|'.join(MONTHS)})(?: month)?(?: \d{{4}})?"
-NAMED_DAY = rf"(?:{'|'.join(sorted(MONTH_ALIASES, key=len, reverse=True))})\.? \d{{1,2}}(?:st|nd|rd|th)?(?:,? \d{{4}})?"
+MONTH_WORD = rf"(?:{'|'.join(sorted(MONTH_ALIASES, key=len, reverse=True))})\.?"
+DAY_NUMBER = r"\d{1,2}(?:st|nd|rd|th)?"
+NAMED_DAY = rf"(?:{MONTH_WORD} {DAY_NUMBER}|{DAY_NUMBER} (?:of )?{MONTH_WORD})(?:,? \d{{4}})?"
 CALENDAR_DAY = rf"(?:{NAMED_DAY}|{ISO_DATE})"
 DAY_RANGE = re.compile(rf"({CALENDAR_DAY}) (?:to|through|and) ({CALENDAR_DAY})", re.I)
-PERIOD = rf"(?:today|tomorrow|yesterday|(?:this|last|next) (?:week|month)|{CALENDAR_DAY}(?: (?:to|through|and) {CALENDAR_DAY})?|{MONTH})"
+PERIOD = rf"(?:today|tomorrow|yesterday|(?:the )?(?:this|last|next) (?:week|month)|{CALENDAR_DAY}(?: (?:to|through|and) {CALENDAR_DAY})?|{MONTH})"
 TRAILING_PERIOD = re.compile(rf"\s+(?:(?:on|for|in|from|between|during)\s+)?({PERIOD})\s*[?.!]*$", re.I)
 QUESTION = re.compile(
     r"(?:(?:please|can you|could you) )*(?:how many |how much |"
@@ -63,6 +65,68 @@ QUESTION = re.compile(
     rf"(?: (?:(?:on|for|in|from|between|during) )?({PERIOD}))?(?: with (?:a )?chart)?\s*[?.!]*",
     re.IGNORECASE,
 )
+BOOKING_ORDER = re.compile(
+    r"(?:(?:please|can you|could you) )*(?:(?:what (?:is|was)|which(?: is| was)?|show(?: me)?|find|tell me|give me|get) )?"
+    r"(?:the )?(?:(most recent|latest|last|earliest|first) (?:(?:new|created|made|received) )?(?:reservation|booking)"
+    r"(?: (?:that (?:was )?|was )?(?:created|made|placed|received|done|booked))?"
+    r"|most recently (?:created|made|placed|received|booked) (?:reservation|booking)"
+    r"|(?:reservation|booking) (?:was )?(?:created|made|placed|received|done|booked) (last|first))[?.!]*",
+    re.IGNORECASE,
+)
+
+
+def booking_order_call(request, zone):
+    question = " ".join(request.question.split())
+    trailing = TRAILING_PERIOD.search(question)
+    period = trailing[1] if trailing else None
+    intent = BOOKING_ORDER.fullmatch(question[:trailing.start()] if trailing else question)
+    if not intent:
+        return None
+    if not period:
+        period = next((match[1] for turn in reversed(request.history) if turn.role == "user"
+                       and (match := TRAILING_PERIOD.search(turn.text))), None)
+    try:
+        start, end = metric_dates(period, request.snapshot_date, zone)
+    except (ValueError, OverflowError):
+        return None
+    if not 0 < (end - start).days <= 366:
+        return None
+    return {"start": start.isoformat(), "end": end.isoformat(),
+            "order": "earliest" if (intent[1] or intent[2] or "").lower() in {"first", "earliest"} else "latest"}
+
+
+def booking_order_answer(start, end, result):
+    period = report_period(start, end)
+    order = "earliest" if result.get("order") == "earliest" else "latest"
+    if result.get("error"):
+        if result["error"] in {"cache_warming", "provider_rate_limited", "event_refresh_pending"}:
+            return f"Reservation records{period} are still syncing from the PMS."
+        if result["error"] == "dates_outside_cached_provider_coverage":
+            return f"Saved reservation records do not cover the requested period{period}."
+        return f"Reservation creation details are unavailable{period}."
+    booking = result.get("booking")
+    if booking is None:
+        answer = f"I found no reservation with a recorded creation time{period} in the saved stays."
+    else:
+        created = datetime.fromisoformat(booking["created_at"])
+        local_time = created.strftime("%H:%M:%S" if created.second else "%H:%M")
+        label = report_period(created.date().isoformat()).removeprefix(" for ")
+        answer = f"The {order} reservation found{period} was created **{label} at {local_time}** (property local time)."
+        if booking["matches_at_timestamp"] > 1:
+            answer += f" {booking['matches_at_timestamp']} reservations share that timestamp."
+        else:
+            if booking.get("start") and booking.get("end"):
+                check_in = report_period(booking["start"]).removeprefix(" for ")
+                check_out = report_period(booking["end"]).removeprefix(" for ")
+                answer += f" Check-in is **{check_in}** and check-out is **{check_out}**."
+            if booking.get("status"):
+                answer += f" Current status is **{booking['status'].replace('_', ' ').lower()}**."
+    metadata = result.get("data", {})
+    if metadata.get("fresh") is False:
+        answer += "\n\nThese are last-synced figures."
+    if metadata.get("records_without_creation_date"):
+        answer += " Some saved reservations have no usable creation timestamp."
+    return answer + " The lookup covers saved stays."
 
 
 def metric_call(request, zone, *, recover_context=False):
@@ -119,13 +183,14 @@ def metric_dates(period, snapshot_date, zone):
         start, _ = metric_dates(selected_range[1], snapshot_date, zone)
         _, end = metric_dates(selected_range[2], snapshot_date, zone)
         return start, end
-    words = period.lower().split()
+    words = period.lower().removeprefix("the ").split()
     offset = {"today": 0, "tomorrow": 1, "yesterday": -1}
     if words[0] in offset:
         day = datetime.now(zone).date() + timedelta(days=offset[words[0]])
         return day, day + timedelta(days=1)
     if re.fullmatch(NAMED_DAY, period, flags=re.I):
-        month, day, *year = period.lower().replace(",", "").replace(".", "").split()
+        first, second, *year = period.lower().replace(" of ", " ").replace(",", "").replace(".", "").split()
+        month, day = (second, first) if first[0].isdigit() else (first, second)
         start = date(int(year[0]) if year else snapshot_date.year, MONTH_ALIASES[month],
                      int(re.sub(r"(?:st|nd|rd|th)$", "", day)))
         return start, start + timedelta(days=1)

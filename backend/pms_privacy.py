@@ -8,10 +8,10 @@ DATE_OR_NUMBER = re.compile(
     r"\+?(?:\d[ ()-]*){7,18}\d(?![\w-]))"
 )
 SENSITIVE_FIELD = re.compile(
-    r"(?i)\b(?:guest name|full name|passport|identity number|card number|street address)"
+    r"(?i)\b(?:guest name|customer name|full name|passport|identity number|card number|street address)"
     r"\s*[:=]\s*[^\n,;?]+"
 )
-REFERENCE = re.compile(r"(?i)\b(reservation|guest)\s+(?:ID\s*[:#]?\s*|#\s*)([A-Za-z0-9_.-]{1,160})")
+REFERENCE = re.compile(r"(?i)\b(reservation|guest|customer)\s+(?:ID\b\s*[:#]?\s*|#\s*)([A-Za-z0-9_.-]{1,160})")
 
 
 def redact_number(match):
@@ -33,7 +33,8 @@ def mask_question(text):
 
     def replace(match):
         alias = f"ref_{len(references) + 1}"
-        references[alias] = (match[1].lower(), match[2].rstrip("."))
+        kind = "guest" if match[1].lower() == "customer" else match[1].lower()
+        references[alias] = (kind, match[2].rstrip("."))
         return f"{match[1]} {alias}"
 
     return redact(REFERENCE.sub(replace, text)), references

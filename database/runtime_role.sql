@@ -1,6 +1,7 @@
 -- Run as the schema owner in each database used by Virgo.
 -- Set a password on virgo_runtime separately using psql's \password command.
 BEGIN;
+SET LOCAL search_path TO public;
 
 DO $$
 BEGIN
@@ -8,7 +9,8 @@ BEGIN
         CREATE ROLE virgo_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
     END IF;
     IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'virgo_runtime'
-               AND (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)) THEN
+               AND (NOT rolcanlogin OR rolsuper OR rolcreatedb OR rolcreaterole
+                        OR rolreplication OR rolbypassrls)) THEN
         RAISE EXCEPTION 'virgo_runtime must be an unprivileged login';
     END IF;
 END
@@ -30,7 +32,7 @@ BEGIN
     FOREACH relation IN ARRAY ARRAY[
         'app_sessions', 'chat_history_conversations', 'chat_exchanges',
         'pms_cache_entries', 'pms_cache_items', 'pms_daily_metrics', 'pms_events', 'pms_sync_checkpoints',
-        'pms_integration_pauses', 'pms_ignored_events',
+        'pms_integration_pauses', 'pms_ignored_events', 'pms_records',
         'hotel_knowledge_corpora', 'hotel_knowledge_chunks'
     ] LOOP
         IF to_regclass('public.' || relation) IS NOT NULL THEN

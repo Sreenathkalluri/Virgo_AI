@@ -9,6 +9,7 @@ const noteMarker = /^>\s*/;
 const negativeAmount = /^(?:\*\*)?(?:[A-Z]{3} )?-\d/;
 const provenance = /^(?:\*\*)?(?:Sources?|Period):(?:\*\*)?/i;
 const sentences = new Intl.Segmenter(undefined, { granularity: 'sentence' });
+const answerStyle = /^<!--\s*virgo:(metric|financial|comparison|policy|procedure|unavailable|general)\s*-->$/i;
 const apiTraceHeading = '\n\n## PMS API checks\n\n';
 
 function leadText(text: string) {
@@ -75,9 +76,13 @@ export default function AnswerContent({ text }: { text: string }) {
   const answer = traceStart < 0 ? text : text.slice(0, traceStart);
   const checks = traceStart < 0 ? [] : text.slice(traceStart + apiTraceHeading.length)
     .split('\n').filter(line => line.startsWith('- ')).map(line => line.slice(2));
-  const lines = answer.split(/\r?\n/).map(line => line.trim());
+  const markdown = answer.split(/\r?\n/).map(line => line.trim());
+  const declaredStyle = markdown.find(Boolean)?.match(answerStyle)?.[1].toLowerCase();
+  const lines = markdown.filter(line => !answerStyle.test(line));
   const isPortfolio = lines.find(Boolean) === '## Portfolio overview';
-  const isFinancial = lines.some(line => /^## (Report details|What drove the total|Transaction activity|Daily breakdown)$/.test(line));
+  const hasFinancialSections = lines.some(line => /^## (Report details|What drove the total|Transaction activity|Daily breakdown)$/.test(line));
+  const kind = isPortfolio ? 'comparison' : declaredStyle ?? (hasFinancialSections ? 'financial' : 'general');
+  const isFinancial = kind === 'financial' || hasFinancialSections;
   const blocks: ReactNode[] = [];
   let index = 0;
   let dailyTableIndex = -1;
@@ -226,16 +231,16 @@ export default function AnswerContent({ text }: { text: string }) {
       </details>);
     }
   }
-  return <div className="answer-content">
+  return <div className="answer-content" data-answer-kind={kind}>
     {blocks}
-    <section className="answer-api-checks" aria-label="PMS API checks">
+    {checks.length > 0 && <section className="answer-api-checks" aria-label="PMS API checks">
       <h4>PMS API checks</h4>
-      {checks.length ? <ul>{checks.map((check, i) => {
+      <ul>{checks.map((check, i) => {
         const failedEndpoint = check.match(/^(.*?)~~(`[^`]+`)~~(.*)$/);
         return <li key={i}>{failedEndpoint
           ? <>{failedEndpoint[1]}<del>{inline(failedEndpoint[2])}</del>{failedEndpoint[3]}</>
           : inline(check)}</li>;
-      })}</ul> : <p>No PMS API trace recorded.</p>}
-    </section>
+      })}</ul>
+    </section>}
   </div>;
 }

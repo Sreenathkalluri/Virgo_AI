@@ -15,7 +15,7 @@ from postgres_errors import StorageError
 
 class PMSQueries(PMSReports):
     def __init__(self, cache, prop, *, allow_stale=False, dashboard=False, warm_daily=False, use_history=True,
-                 cached_only=False):
+                 cached_only=False, defer_daily=False):
         self.cache = cache
         self.prop = prop
         self.allow_stale = allow_stale
@@ -23,6 +23,7 @@ class PMSQueries(PMSReports):
         self.warm_daily = warm_daily
         self.use_history = use_history
         self.cached_only = cached_only
+        self.defer_daily = defer_daily
 
     def history(self, name, day):
         if self.use_history:
@@ -54,7 +55,12 @@ class PMSQueries(PMSReports):
                 if (query.end - query.start).days != 1:
                     raise PMSError("operational_occupancy_requires_current_cloudbeds_date")
                 return self.cache.operational_occupancy(self.prop, query.start)
-            calculate = self.financial if name in {"calculate_revenue", "get_payment_summary"} else self.reservations
+            if name in {"calculate_revenue", "get_payment_summary"}:
+                calculate = self.financial
+            elif name == "get_booking_by_creation_time":
+                calculate = self.booking_by_creation_time
+            else:
+                calculate = self.reservations
             try:
                 return calculate(name, query)
             except PMSError as exc:
@@ -73,7 +79,8 @@ class PMSQueries(PMSReports):
     def inventory(self, name):
         entity = {"get_room_inventory": "rooms", "get_guest_directory_summary": "guests",
                   "get_service_inventory": "services"}[name]
-        meta, pages = self.cache.scan(self.prop, entity, allow_stale=self.allow_stale)
+        options = {"cached_only": True} if self.cached_only else {}
+        meta, pages = self.cache.scan(self.prop, entity, allow_stale=self.allow_stale, **options)
         count = 0
         active_rooms = 0
         breakdown = Counter()
@@ -96,7 +103,8 @@ class PMSQueries(PMSReports):
 
     def details(self, name, record_id):
         entity = "guests" if name == "get_guest_information" else "reservations"
-        row, meta = self.cache.record(self.prop, entity, record_id)
+        options = {"allow_stale": True} if self.allow_stale and capabilities(self.prop.provider).queued_snapshots else {}
+        row, meta = self.cache.record(self.prop, entity, record_id, **options)
         result = {"found": bool(row), "data": meta}
         if row and entity == "reservations":
             result.update({field: row.get(field) for field in ("status", "start", "end", "actual_start", "actual_end")})

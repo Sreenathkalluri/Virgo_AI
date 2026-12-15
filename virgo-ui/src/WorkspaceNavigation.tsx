@@ -18,6 +18,9 @@ const paths: Record<string, string> = {
   New: 'M12 5H5v15h15v-7m-10 2 1-4 7-7a2 2 0 0 1 3 3l-7 7z',
   Refresh: 'M20 10a8 8 0 0 0-14-4L3 9m0-5v5h5m-4 5a8 8 0 0 0 14 4l3-3m0 5v-5h-5',
   Pdf: 'M14 3H6v18h12V7zm0 0v5h4m-6 3v7m-3-3 3 3 3-3',
+  Arrivals: 'M12 3v13m-6-6 6 6 6-6M5 21h14',
+  Departures: 'M12 16V3m-6 6 6-6 6 6M5 21h14',
+  Reservations: 'M4 6h16v14H4zM4 10h16M8 4v4m8-4v4m-4 4v6m-3-3h6',
 };
 
 export function NavigationIcon({ name }: { name: keyof typeof paths }) {

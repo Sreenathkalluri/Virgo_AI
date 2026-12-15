@@ -33,6 +33,18 @@ def identifier(value):
     raise PMSError("invalid_provider_identifier")
 
 
+def customer_contact(*, names, email, phone):
+    """Select displayable contact fields from a single provider record."""
+    def clean(value):
+        return " ".join(value.split())[:254] if isinstance(value, str) else ""
+
+    return {
+        "name": " ".join(filter(None, map(clean, names)))[:254] or None,
+        "email": clean(email) or None,
+        "phone": clean(phone) or None,
+    }
+
+
 def code(value):
     if value is None:
         return None
@@ -64,6 +76,7 @@ def money(value):
 
 
 class PMSAdapter(ABC):
+    retry_rate_limited_pages = False
     capabilities: IntegrationCapabilities
     incremental_resources: frozenset[str] = frozenset()
     public_reservation_statuses = frozenset({
@@ -141,7 +154,7 @@ class PMSAdapter(ABC):
         succeeded = False
         started = monotonic() if logger.isEnabledFor(logging.DEBUG) else None
         try:
-            payload = self._request(method, url, **kwargs)
+            payload = self._request_with_backoff(method, url, **kwargs)
             succeeded = payload.get("success") is not False
             return payload
         finally:
@@ -154,6 +167,21 @@ class PMSAdapter(ABC):
                     "api_endpoint": endpoint, "duration_ms": round((monotonic() - started) * 1000),
                     "api_succeeded": succeeded,
                 })
+
+    def _request_with_backoff(self, method, url, **kwargs):
+        retries = 4 if self.retry_rate_limited_pages else 0
+        wait_budget = 180
+        for attempt in range(retries + 1):
+            try:
+                return self._request(method, url, **kwargs)
+            except PMSError as exc:
+                if str(exc) != "provider_rate_limited" or attempt == retries:
+                    raise
+                delay = self.retry_after(self.http)
+                if delay > wait_budget:
+                    raise
+                sleep(delay)
+                wait_budget -= delay
 
     def _request(self, method, url, **kwargs):
         for attempt in range(4):
@@ -213,6 +241,9 @@ class PMSAdapter(ABC):
 
     @abstractmethod
     def fetch_record(self, entity, record_id): ...
+
+    def fetch_customer_contact(self, record_id):
+        raise PMSError("customer_contact_unsupported")
 
     def utc(self, value):
         value = timestamp(value, self.prop.timezone)

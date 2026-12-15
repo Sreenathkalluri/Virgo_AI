@@ -50,7 +50,10 @@ class EventUpdates:
                         raise PMSError("update_lease_lost")
                     snapshot = batch.get_field(key, "@snapshot")
                     previous_snapshot_row = batch.get_field(key, record_id)
-                    previous = previous_snapshot_row or batch.get(point)
+                    persisted = batch.statements.run("""
+                        SELECT payload::text FROM pms_records WHERE scope = %s AND record_id = %s
+                    """, (key, record_id)).fetchone()
+                    previous = persisted[0] if persisted else previous_snapshot_row or batch.get(point)
                     previous_version = json.loads(previous).get("updated_at") if previous else None
                     if previous and row and "housekeeping" in row:
                         row = {**json.loads(previous), "housekeeping": row["housekeeping"]}
@@ -58,6 +61,17 @@ class EventUpdates:
                     if version and previous_version and timestamp_older(version, previous_version):
                         raise PMSError("provider_record_version_regressed")
                     encoded = encode(row) if row else None
+                    if encoded is not None:
+                        batch.statements.run("""
+                            INSERT INTO pms_records (scope, record_id, payload) VALUES (%s, %s, %s::jsonb)
+                            ON CONFLICT (scope, record_id) DO UPDATE
+                            SET payload = EXCLUDED.payload, synced_at = now()
+                            WHERE pms_records.payload IS DISTINCT FROM EXCLUDED.payload
+                        """, (key, record_id, encoded))
+                    else:
+                        batch.statements.run("""
+                            DELETE FROM pms_records WHERE scope = %s AND record_id = %s
+                        """, (key, record_id))
                     batch.defer()
                     if snapshot and encoded != previous_snapshot_row:
                         fields = {"@revision": uuid4().hex, "@changed": pms_cache_common.now().isoformat()}

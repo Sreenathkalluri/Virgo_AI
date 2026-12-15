@@ -43,6 +43,12 @@ class AvailabilityCache:
                 if not any(changed and timestamp_older(reconciled, changed)
                            for versions in changes for changed in versions):
                     return report
+        if end - start > timedelta(days=1):
+            nightly = self._availability_from_nights(prop, base, start, end, started, requested_at)
+            if nightly and nightly["data"]["fresh"]:
+                return nightly
+            if report is None:
+                report = nightly
         if (self.background_reads or cached_only) and not refresh:
             error = self.store.get(key + ":error")
             if not error:
@@ -77,6 +83,55 @@ class AvailabilityCache:
             batch.delete(key + ":error")
             batch.execute()
         return result
+
+    def _availability_from_nights(self, prop, base, start, end, started, requested_at):
+        days = [start + timedelta(days=offset) for offset in range((end - start).days)]
+        with self.store.batch() as batch:
+            for day in days:
+                batch.get(f"{base}:{day}:{day + timedelta(days=1)}")
+            for entity in ("reservations", "rooms"):
+                batch.get_fields(self.key(prop, entity), ("@changed", "@event"))
+            *values, reservation_changes, room_changes = batch.execute()
+        if not all(values):
+            return None
+        nights = [json.loads(value) for value in values]
+        basis, scope = nights[0].get("basis"), nights[0].get("scope_label")
+        fields = ("booked_room_nights", "usable_room_nights", "unbooked_room_nights")
+        if any(
+            report.get("basis") != basis or report.get("scope_label") != scope
+            or not report["data"].get("complete") or "booked_occupancy_percent" not in report
+            or any(field not in report for field in fields)
+            for report in nights
+        ):
+            return None
+        timestamps = [datetime.fromisoformat(report["data"]["reconciled_at"]) for report in nights]
+        if requested_at and any(timestamp_older(value.isoformat(), requested_at) for value in timestamps):
+            return None
+        today = started.astimezone(prop.timezone).date()
+        changes = [value for value in (*reservation_changes, *room_changes) if value]
+        fresh = all(
+            (started - timestamp).total_seconds() <= HISTORICAL_AVAILABILITY_REFRESH
+            if day + timedelta(days=1) < today else
+            (started - timestamp).total_seconds() <= self.fresh_for
+            and not any(timestamp_older(timestamp.isoformat(), change) for change in changes)
+            for day, timestamp in zip(days, timestamps)
+        )
+        totals = {field: sum(report[field] for report in nights) for field in fields}
+        booked, usable = totals["booked_room_nights"], totals["usable_room_nights"]
+        return {
+            "basis": basis, "scope_label": scope, "rooms": None, **totals,
+            "booked_occupancy_percent": round(100 * booked / usable, 2) if usable else None,
+            "by_night": {day.isoformat(): report["booked_occupancy_percent"] for day, report in zip(days, nights)},
+            "data": {**self._availability_metadata(prop, min(timestamps)), "fresh": fresh},
+        }
+
+    def cached_availability_nights(self, prop, days):
+        base = self.availability_key(prop)
+        with self.store.batch() as batch:
+            for day in days:
+                batch.get(f"{base}:{day}:{day + timedelta(days=1)}")
+            values = batch.execute()
+        return {day: json.loads(value) for day, value in zip(days, values) if value}
 
     @staticmethod
     def _availability_metadata(prop, started):

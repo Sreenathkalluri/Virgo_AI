@@ -21,9 +21,7 @@ class IntegrationCapabilities:
     bounded_stays: bool = False
     extended_reservation_cache: bool = False
     incremental_until_expiry: bool = False
-    retry_snapshot_pages: bool = False
     unique_snapshot_pages: bool = False
-    atomic_incremental_resources: frozenset[str] = frozenset()
     snapshot_error_overlap: str = "overlapping_provider_pages"
 
 

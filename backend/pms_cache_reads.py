@@ -82,12 +82,16 @@ class SnapshotReads:
                     and meta["coverage_until"] >= horizon.isoformat())
         return True
 
-    def record(self, prop, entity, record_id):
+    def record(self, prop, entity, record_id, *, allow_stale=False):
         if entity not in capabilities(prop.provider).resources:
             raise PMSError("unsupported_entity")
         key = self.key(prop, entity)
         meta = self.metadata(prop, entity)
-        row = self.store.get_field(key, record_id) if meta["fresh"] else None
+        serve_saved = (allow_stale and self.background_reads and capabilities(prop.provider).queued_snapshots
+                       and meta["available"] and not meta["writing"])
+        row = self.store.get_field(key, record_id) if meta["fresh"] or serve_saved else None
+        if row is not None and serve_saved and not meta["fresh"]:
+            self.request_mews_refresh(prop, entity)
         if row is None and not meta["available"] and not meta["pending_events"]:
             row = self.store.get(key + ":record:" + record_id)
         if row is not None:

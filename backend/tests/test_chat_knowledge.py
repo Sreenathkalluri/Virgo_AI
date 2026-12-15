@@ -20,7 +20,7 @@ class ChatKnowledgeTests(TestCase):
         with (
             patch("pms_config.authorized_property", return_value=prop),
             patch("chat_knowledge.search_knowledge", return_value=results) as search,
-            patch("chat_knowledge.complete_message",
+            patch("llm.complete_message",
                   return_value=({"content": "Check-in starts at 3 PM."}, "model")) as complete,
             patch("orchestrator.run_chat") as workflow,
         ):
@@ -28,21 +28,20 @@ class ChatKnowledgeTests(TestCase):
         self.assertIn("3 PM", result["answer"])
         self.assertEqual(result["data_status"]["search_hotel_knowledge"]["matches"], 1)
         workflow.assert_not_called()
-        search.assert_called_once_with(prop, {"query": request.question}, corpus="knowledge", embedding_timeout=2.5)
+        search.assert_called_once_with(prop, {"query": request.question}, corpus="knowledge", embedding_timeout=8)
         complete.assert_called_once()
-        self.assertLessEqual(complete.call_args.kwargs["timeout"], 6)
-        self.assertIn("check-in.md", complete.call_args.args[0][1]["content"])
+        self.assertIn("check-in.md", complete.call_args.args[0][-1]["content"])
 
-    def test_summary_timeout_preserves_retrieved_excerpt(self):
+    def test_summary_timeout_is_an_explicit_error(self):
         results = {"data": {"available": True, "matches": 1},
                    "excerpts": [{"document": "policy.md", "text": "Check-in begins at 3 PM."}]}
         with (
             patch("chat_knowledge.search_knowledge", return_value=results),
-            patch("chat_knowledge.complete_message", side_effect=HTTPException(504)),
+            patch("llm.complete_message", side_effect=HTTPException(504)),
         ):
-            result = answer_from_knowledge(object(), "Check-in policy?", "knowledge")
-        self.assertIn("Check-in begins at 3 PM.", result["answer"])
-        self.assertFalse(result["data_status"]["search_hotel_knowledge"]["summary_available"])
+            with self.assertRaises(HTTPException) as raised:
+                answer_from_knowledge(object(), "Check-in policy?", "knowledge")
+        self.assertEqual(raised.exception.status_code, 504)
 
     def test_structured_and_exact_booking_questions_stay_out_of_vector_fast_path(self):
         self.assertIsNone(knowledge_intent("How many bookings today?"))

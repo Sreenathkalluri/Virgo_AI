@@ -1,6 +1,9 @@
--- Virgo AI application schema for PostgreSQL with pgvector.
+-- Complete Virgo schema for a fresh single database with pgvector.
+-- Run as the database owner, then apply runtime_role.sql.
 BEGIN;
+SET LOCAL search_path TO public;
 
+-- Authentication and chat history.
 CREATE TABLE IF NOT EXISTS app_users (
     id BIGSERIAL PRIMARY KEY,
     email TEXT NOT NULL UNIQUE,
@@ -56,7 +59,7 @@ CREATE TABLE IF NOT EXISTS chat_exchanges (
     PRIMARY KEY (conversation_id, version)
 );
 
--- Expiring PMS cache, snapshots, queues, and leases.
+-- PMS storage used by the API and worker.
 CREATE UNLOGGED TABLE IF NOT EXISTS pms_cache_entries (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     name text NOT NULL UNIQUE,
@@ -86,26 +89,6 @@ CREATE TABLE IF NOT EXISTS pms_daily_metrics (
 CREATE INDEX IF NOT EXISTS pms_daily_metrics_date_idx ON pms_daily_metrics (report_date);
 REVOKE ALL ON pms_daily_metrics FROM PUBLIC;
 
--- Expiring property-scoped pgvector knowledge.
-CREATE EXTENSION IF NOT EXISTS vector;
-CREATE UNLOGGED TABLE IF NOT EXISTS hotel_knowledge_corpora (
-    scope text PRIMARY KEY,
-    expires_at timestamptz NOT NULL
-);
-CREATE INDEX IF NOT EXISTS hotel_knowledge_expiry_idx ON hotel_knowledge_corpora (expires_at);
-CREATE UNLOGGED TABLE IF NOT EXISTS hotel_knowledge_chunks (
-    scope text NOT NULL REFERENCES hotel_knowledge_corpora(scope) ON DELETE CASCADE,
-    position integer NOT NULL,
-    source text NOT NULL,
-    content text NOT NULL,
-    embedding vector(1536) NOT NULL,
-    PRIMARY KEY (scope, position)
-);
-CREATE INDEX IF NOT EXISTS hotel_knowledge_embedding_idx
-    ON hotel_knowledge_chunks USING hnsw (embedding vector_cosine_ops);
-
-COMMIT;
-
 -- Durable PMS event inbox.
 CREATE TABLE IF NOT EXISTS pms_events (
     scope text NOT NULL,
@@ -115,7 +98,7 @@ CREATE TABLE IF NOT EXISTS pms_events (
     received_at timestamptz NOT NULL DEFAULT now(),
     available_at timestamptz NOT NULL DEFAULT now(),
     status text NOT NULL DEFAULT 'pending'
-        CHECK (status IN ('pending', 'processing', 'retry', 'completed', 'dead_letter')),
+        CHECK (status IN ('pending', 'processing', 'retry', 'completed', 'failed', 'dead_letter')),
     attempts integer NOT NULL DEFAULT 0,
     attempt_history jsonb NOT NULL DEFAULT '[]'::jsonb,
     claim_token text,
@@ -151,6 +134,24 @@ ALTER TABLE pms_events ADD COLUMN IF NOT EXISTS integration jsonb;
 ALTER TABLE pms_events ADD COLUMN IF NOT EXISTS event_type text;
 ALTER TABLE pms_events ADD COLUMN IF NOT EXISTS provider_timestamp timestamptz;
 
+-- Keep legacy dead-letter rows readable and compatible with rolling deployments.
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conrelid = 'pms_events'::regclass
+          AND conname = 'pms_events_status_check'
+          AND position('''failed''' in pg_get_constraintdef(oid)) = 0
+    ) THEN
+        ALTER TABLE pms_events DROP CONSTRAINT pms_events_status_check;
+        ALTER TABLE pms_events ADD CONSTRAINT pms_events_status_check
+            CHECK (status IN ('pending', 'processing', 'retry', 'completed', 'failed', 'dead_letter'));
+    END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS pms_events_property_status_idx
+    ON pms_events ((integration->>'property_id'), status, received_at) WHERE integration IS NOT NULL;
+CREATE INDEX IF NOT EXISTS pms_events_terminal_idx
+    ON pms_events (status, finished_at) WHERE status IN ('completed', 'failed', 'dead_letter');
+
 CREATE TABLE IF NOT EXISTS pms_ignored_events (
     id text PRIMARY KEY,
     scope text NOT NULL,
@@ -162,3 +163,33 @@ CREATE TABLE IF NOT EXISTS pms_ignored_events (
 CREATE INDEX IF NOT EXISTS pms_ignored_events_retention_idx ON pms_ignored_events (received_at);
 CREATE INDEX IF NOT EXISTS pms_ignored_events_status_idx ON pms_ignored_events (scope, classification);
 REVOKE ALL ON pms_ignored_events FROM PUBLIC;
+
+-- Logged normalized provider records survive cache expiry.
+CREATE TABLE IF NOT EXISTS pms_records (
+    scope text NOT NULL,
+    record_id text NOT NULL,
+    payload jsonb NOT NULL,
+    synced_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (scope, record_id)
+);
+REVOKE ALL ON pms_records FROM PUBLIC;
+
+-- Expiring property-scoped pgvector knowledge.
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE UNLOGGED TABLE IF NOT EXISTS hotel_knowledge_corpora (
+    scope text PRIMARY KEY,
+    expires_at timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS hotel_knowledge_expiry_idx ON hotel_knowledge_corpora (expires_at);
+CREATE UNLOGGED TABLE IF NOT EXISTS hotel_knowledge_chunks (
+    scope text NOT NULL REFERENCES hotel_knowledge_corpora(scope) ON DELETE CASCADE,
+    position integer NOT NULL,
+    source text NOT NULL,
+    content text NOT NULL,
+    embedding vector(1536) NOT NULL,
+    PRIMARY KEY (scope, position)
+);
+CREATE INDEX IF NOT EXISTS hotel_knowledge_embedding_idx
+    ON hotel_knowledge_chunks USING hnsw (embedding vector_cosine_ops);
+
+COMMIT;

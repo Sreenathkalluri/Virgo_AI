@@ -75,7 +75,7 @@ class SnapshotSync:
             started = pms_cache_common.now()
             try:
                 adapter = self.adapter(prop)
-                if self.background_reads and spec.retry_snapshot_pages:
+                if self.background_reads or force:
                     adapter.retry_rate_limited_pages = True
                 adapter.validate_connection()
                 with self.store.batch() as batch:
@@ -129,6 +129,32 @@ class SnapshotSync:
                             AND (staged.value::jsonb ->> 'updated_at')::timestamptz
                                 < (previous.value::jsonb ->> 'updated_at')::timestamptz
                     """, (stage, key))
+                    batch.statements.run("""
+                        UPDATE pms_cache_items AS staged SET value = saved.payload::text
+                        FROM pms_cache_entries AS entry, pms_records AS saved
+                        WHERE entry.name = %s AND saved.scope = %s
+                            AND staged.entry_id = entry.id AND staged.field = saved.record_id
+                            AND staged.field NOT LIKE '@%%'
+                            AND (staged.value::jsonb ->> 'updated_at')::timestamptz
+                                < (saved.payload ->> 'updated_at')::timestamptz
+                    """, (stage, key))
+                    batch.statements.run("""
+                        INSERT INTO pms_records (scope, record_id, payload)
+                        SELECT %s, item.field, item.value::jsonb
+                        FROM pms_cache_entries AS entry
+                        JOIN pms_cache_items AS item ON item.entry_id = entry.id
+                        WHERE entry.name = %s AND item.field NOT LIKE '@%%'
+                        ON CONFLICT (scope, record_id) DO UPDATE
+                        SET payload = EXCLUDED.payload, synced_at = now()
+                        WHERE pms_records.payload IS DISTINCT FROM EXCLUDED.payload
+                    """, (key, stage))
+                    batch.statements.run("""
+                        DELETE FROM pms_records AS saved WHERE saved.scope = %s AND NOT EXISTS (
+                            SELECT 1 FROM pms_cache_entries AS entry
+                            JOIN pms_cache_items AS item ON item.entry_id = entry.id
+                            WHERE entry.name = %s AND item.field = saved.record_id
+                        )
+                    """, (key, stage))
                     if last_event:
                         batch.set_fields(stage, "@event", last_event)
                     comparable = {name: value for name, value in meta.items() if name != "reconciled_at"}
@@ -178,34 +204,30 @@ class SnapshotSync:
             start = datetime.fromisoformat(checkpoint) - timedelta(seconds=operational_settings().PMS_RECONCILE_OVERLAP_SECONDS)
             try:
                 adapter = self.adapter(prop)
+                if self.background_reads:
+                    adapter.retry_rate_limited_pages = True
                 adapter.validate_connection()
-                pages = adapter.fetch_incremental_updates(entity, start, stop)
-                if entity in spec.atomic_incremental_resources:
-                    # Publish both order-item queries together so a failed provider
-                    # page cannot expose a partially refreshed daily revenue total.
-                    rows = {}
-                    for page in pages:
-                        lock.renew(300)
-                        for row in page:
-                            previous = rows.get(row["id"])
-                            if previous and previous.get("updated_at") and (
-                                not row.get("updated_at") or timestamp_older(row["updated_at"], previous["updated_at"])
-                            ):
-                                continue
-                            rows[row["id"]] = row
-                    pages = (list(rows.values()),)
-                for page in pages:
+                # Validate all provider pages before publishing records and the checkpoint.
+                rows = {}
+                for page in adapter.fetch_incremental_updates(entity, start, stop):
                     lock.renew(300)
-                    if not page:
-                        continue
-                    with self.store.batch() as batch:
-                        batch.lock_keys(key, lock.name)
-                        if not batch.has_field(key, "@snapshot") or batch.get(lock.name) != lock.token:
-                            raise PMSError("poll_cache_lost")
-                        previous = batch.get_fields(key, [row["id"] for row in page])
+                    for row in page:
+                        previous = rows.get(row["id"])
+                        if previous and previous.get("updated_at") and (
+                            not row.get("updated_at") or timestamp_older(row["updated_at"], previous["updated_at"])
+                        ):
+                            continue
+                        rows[row["id"]] = row
+                lock.renew(300)
+                with self.store.batch() as batch:
+                    batch.lock_keys(key, lock.name)
+                    if not batch.has_field(key, "@snapshot") or batch.get(lock.name) != lock.token:
+                        raise PMSError("poll_cache_lost")
+                    if rows:
+                        previous = batch.get_fields(key, rows)
                         changes = {}
                         outside_coverage = []
-                        for row, value in zip(page, previous):
+                        for row, value in zip(rows.values(), previous):
                             old_version = json.loads(value).get("updated_at") if value else None
                             if old_version and row.get("updated_at") and timestamp_older(row["updated_at"], old_version):
                                 continue
@@ -219,19 +241,27 @@ class SnapshotSync:
                             encoded = encode(row)
                             if encoded != value:
                                 changes[row["id"]] = encoded
-                        if not changes and not outside_coverage:
-                            continue
-                        batch.defer()
-                        batch.set_fields(key, mapping={
-                            "@revision": uuid4().hex, "@changed": pms_cache_common.now().isoformat(), **changes,
-                        })
+                        if changes:
+                            batch.statements.run("""
+                                INSERT INTO pms_records (scope, record_id, payload)
+                                SELECT %s, record_id, payload
+                                FROM unnest(%s::text[], %s::jsonb[]) AS incoming(record_id, payload)
+                                ON CONFLICT (scope, record_id) DO UPDATE
+                                SET payload = EXCLUDED.payload, synced_at = now()
+                                WHERE pms_records.payload IS DISTINCT FROM EXCLUDED.payload
+                            """, (key, list(changes), list(changes.values())))
                         if outside_coverage:
-                            batch.delete_fields(key, *outside_coverage)
-                        batch.execute()
-                with self.store.batch() as batch:
-                    batch.lock_keys(key, lock.name)
-                    if not batch.has_field(key, "@snapshot") or batch.get(lock.name) != lock.token:
-                        raise PMSError("poll_cache_lost")
+                            batch.statements.run("""
+                                DELETE FROM pms_records WHERE scope = %s AND record_id = ANY(%s)
+                            """, (key, outside_coverage))
+                        if changes or outside_coverage:
+                            batch.defer()
+                            batch.set_fields(key, mapping={
+                                "@revision": uuid4().hex, "@changed": pms_cache_common.now().isoformat(), **changes,
+                            })
+                            if outside_coverage:
+                                batch.delete_fields(key, *outside_coverage)
+                            batch.execute()
                     batch.defer()
                     batch.set_fields(key, "@polled_through", stop.isoformat())
                     if self.store.event_schema_ready():

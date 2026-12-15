@@ -107,34 +107,20 @@ class LangGraphTests(unittest.TestCase):
         complete.assert_called_once()
 
     @patch('orchestrator.complete_message')
-    def test_timeout_returns_retrieved_metrics_without_another_model_call(self, complete):
+    def test_timeout_after_retrieval_does_not_publish_a_template_answer(self, complete):
         complete.side_effect = [(tool_call('get_room_inventory'), 'test'), HTTPException(504)]
         executor = MagicMock(return_value={'record_count': 12, 'data': {'fresh': True, 'complete': True}})
-        result = run_chat('Show hotel inventory', 'hotel-a', '2026-11-11', tool_executor=executor)
-        self.assertIn('Room resources: **12**', result['answer'])
-        self.assertEqual(result['tools_used'][0]['result']['record_count'], 12)
+        with self.assertRaises(HTTPException) as raised:
+            run_chat('Show hotel inventory', 'hotel-a', '2026-11-11', tool_executor=executor)
+        self.assertEqual(raised.exception.status_code, 504)
+        executor.assert_called_once()
         self.assertEqual(complete.call_count, 2)
-
-    @patch('orchestrator.complete_message')
-    def test_financial_results_are_rendered_as_an_answer_after_synthesis_timeout(self, complete):
-        complete.side_effect = [
-            (tool_call('calculate_revenue', arguments={'start': '2026-12-02', 'end': '2026-12-03'}), 'test'),
-            HTTPException(504),
-        ]
-        result = run_chat('Show revenue details', 'hotel-a', '2026-12-02', tool_executor=MagicMock(return_value={
-            'totals': {'GBP': '1498.65'}, 'count': 3, 'basis': 'consumed_net_order_items',
-            'data': {'fresh': True, 'complete': True},
-        }))
-        self.assertTrue(result['answer'].startswith('Revenue for 2026-12-02 was **GBP 1,498.65**.'))
-        self.assertIn('**3** matching entries.', result['answer'])
-        self.assertIn('Net revenue from consumed order items.', result['answer'])
-        self.assertNotIn('timed out', result['answer'])
 
     @patch('orchestrator.build_chat_graph', side_effect=GraphRuntimeUnavailable)
     @patch('orchestrator.complete_message', side_effect=HTTPException(504))
-    def test_timeout_before_retrieval_returns_retry_guidance(self, complete, graph):
+    def test_timeout_before_retrieval_reaches_the_caller(self, complete, graph):
         executor = MagicMock()
-        result = run_chat('Show hotel inventory', 'hotel-a', '2026-11-11', tool_executor=executor)
-        self.assertIn('Ask for one hotel metric or one date', result['answer'])
-        self.assertEqual(result['tools_used'], [])
+        with self.assertRaises(HTTPException) as raised:
+            run_chat('Show hotel inventory', 'hotel-a', '2026-11-11', tool_executor=executor)
+        self.assertEqual(raised.exception.status_code, 504)
         executor.assert_not_called()

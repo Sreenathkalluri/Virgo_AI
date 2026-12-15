@@ -1,11 +1,10 @@
 """Read-only Mews provider integration."""
 from datetime import datetime, time, timedelta, timezone
 from threading import Lock
-from time import sleep
 from weakref import WeakKeyDictionary
 
 from mews import MewsClient, MewsError
-from pms_adapter_base import PMSAdapter, identifier, money, timestamp
+from pms_adapter_base import PMSAdapter, customer_contact, identifier, money, timestamp
 from pms_config import ENTITIES, PMSError
 from pms_capabilities import FinancialFact, IntegrationCapabilities
 from websockets.asyncio.client import connect
@@ -20,8 +19,7 @@ class MewsAdapter(PMSAdapter):
         reconcile_env="PMS_MEWS_RECONCILE_SECONDS", reconcile_default=600, reconcile_minimum=60,
         webhooks=True, stream_env="PMS_MEWS_WEBSOCKET", provider_availability=True,
         queued_snapshots=True, bounded_stays=True, extended_reservation_cache=True,
-        incremental_until_expiry=True, retry_snapshot_pages=True,
-        atomic_incremental_resources=frozenset({"financial_transactions"}),
+        incremental_until_expiry=True,
     )
 
     async def stream_packets(self):
@@ -132,7 +130,6 @@ class MewsAdapter(PMSAdapter):
 
     _rate_lock = Lock()
     _retry_at = WeakKeyDictionary()
-    retry_rate_limited_pages = False
 
     endpoints = {
         "reservations": ("reservations/getAll/2023-06-06", "Reservations", "ReservationIds"),
@@ -154,19 +151,7 @@ class MewsAdapter(PMSAdapter):
         url = self.client.base + "/api/connector/v1/" + endpoint
         body = {**parameters, "ClientToken": self.client.client_token,
                 "AccessToken": self.client.access_token, "Client": self.client.client_name}
-        retries = 4 if self.retry_rate_limited_pages else 0
-        wait_budget = 180
-        for attempt in range(retries + 1):
-            try:
-                return self.request("POST", url, json=body)
-            except PMSError as exc:
-                if str(exc) != "provider_rate_limited" or attempt == retries:
-                    raise
-                delay = self.retry_after(self.http)
-                if delay > wait_budget:
-                    raise
-                sleep(delay)
-                wait_budget -= delay
+        return self.request("POST", url, json=body)
 
     def validate_connection(self):
         if getattr(self, "_enterprise_validated", False):
@@ -393,6 +378,27 @@ class MewsAdapter(PMSAdapter):
                 if row["id"] == record_id:
                     return row
         return None
+
+    def fetch_customer_contact(self, record_id):
+        self.validate_connection()
+        payload = self.call("customers/getAll", {
+            "CustomerIds": [identifier(record_id)],
+            "ActivityStates": ["Active"],
+            "Extent": {"Customers": True, "Addresses": False},
+            "Limitation": {"Count": 1},
+        })
+        rows = payload.get("Customers")
+        if not isinstance(rows, list) or len(rows) > 1:
+            raise PMSError("invalid_mews_customer_response")
+        if not rows:
+            return None
+        row = self.checked(rows[0], "EnterpriseId")
+        if identifier(row.get("Id")) != record_id:
+            raise PMSError("provider_record_mismatch")
+        if row.get("IsAnonymized") is True:
+            return None
+        return customer_contact(names=(row.get("FirstName"), row.get("LastName")),
+                                email=row.get("Email"), phone=row.get("Phone"))
 
     def normalize(self, entity, raw):
         raw = self.checked(raw, "EnterpriseId")

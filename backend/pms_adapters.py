@@ -24,7 +24,6 @@ def register_adapter(name: str, adapter: type[PMSAdapter]) -> None:
             or not spec.resources or len(set(spec.resources)) != len(spec.resources)
             or set(spec.resources) - set(ENTITIES)
             or adapter.incremental_resources - set(spec.resources)
-            or spec.atomic_incremental_resources - adapter.incremental_resources
             or any(delay < 0 or set(entities) - set(spec.resources) for delay, entities in spec.reconcile_groups)
             or (spec.webhooks and (adapter.webhook_source is PMSAdapter.webhook_source
                                   or adapter.webhook_changes is PMSAdapter.webhook_changes))

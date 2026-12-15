@@ -7,7 +7,7 @@ import re
 from threading import Lock
 from weakref import WeakKeyDictionary
 
-from pms_adapter_base import PMSAdapter, identifier, money
+from pms_adapter_base import PMSAdapter, customer_contact, identifier, money
 from pms_config import ENTITIES, PMSError
 from pms_capabilities import FinancialFact, IntegrationCapabilities
 from pms_webhook import IgnoredWebhook, InvalidWebhook, WebhookChange
@@ -283,10 +283,12 @@ class CloudbedsAdapter(PMSAdapter):
                 rows = [room for group in rows
                         for room in self.checked(group, "propertyID")["rooms"]]
             records = [self.normalize(entity, row) for row in rows]
-            fingerprint = hashlib.sha256(json.dumps(sorted(row["id"] for row in records)).encode()).digest()
-            if records and fingerprint in seen:
+            ids = {row["id"] for row in records}
+            if records and ids <= seen:
                 raise PMSError("repeated_cloudbeds_page")
-            seen.add(fingerprint)
+            if len(ids) != len(records) or seen.intersection(ids):
+                raise PMSError("cloudbeds_overlapping_pages")
+            seen.update(ids)
             yield records
             received += len(records)
             total = payload.get("total")
@@ -378,6 +380,27 @@ class CloudbedsAdapter(PMSAdapter):
             return row
         return next((row for page in self.accounting(entity, record_id)
                      for row in page if row["id"] == record_id), None)
+
+    def fetch_customer_contact(self, record_id):
+        self.validate_connection()
+        try:
+            raw = self.call("getGuest", {"guestID": identifier(record_id)})["data"]
+        except PMSError as exc:
+            if str(exc) == "provider_http_404":
+                return None
+            raise
+        if raw is None or raw == {}:
+            return None
+        raw = self.checked(self.checked(raw, "propertyID"), "propertyId")
+        if raw.get("guestID") is not None and identifier(raw["guestID"]) != record_id:
+            raise PMSError("provider_record_mismatch")
+        if raw.get("isAnonymized") is True:
+            return None
+        names = (raw.get("guestFirstName"), raw.get("guestLastName"))
+        if not any(names):
+            names = (raw.get("guestName"),)
+        return customer_contact(names=names, email=raw.get("guestEmail"),
+                                phone=raw.get("guestPhone") or raw.get("guestCellPhone"))
 
     def normalize(self, entity, raw):
         raw = self.checked(self.checked(raw, "propertyID"), "propertyId")

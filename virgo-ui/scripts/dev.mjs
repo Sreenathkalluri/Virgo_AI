@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { createConnection } from 'node:net';
-import { resolve } from 'node:path';
+import { delimiter, resolve } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createServer, loadEnv } from 'vite';
@@ -43,12 +43,30 @@ function stopOwnedApi() {
   }
 }
 
+function apiEnvironment() {
+  if (!windows || !process.env.ProgramFiles) return process.env;
+  const postgres = resolve(process.env.ProgramFiles, 'PostgreSQL');
+  if (!existsSync(postgres)) return process.env;
+
+  // Psycopg can use the installed libpq if Windows blocks its bundled DLL.
+  const libraryPaths = readdirSync(postgres, { withFileTypes: true })
+    .filter(entry => entry.isDirectory())
+    .map(entry => resolve(postgres, entry.name, 'bin'))
+    .filter(bin => existsSync(resolve(bin, 'libpq.dll')))
+    .sort((first, second) => second.localeCompare(first, undefined, { numeric: true }));
+  if (!libraryPaths.length) return process.env;
+
+  const pathKey = Object.keys(process.env).find(key => key.toLowerCase() === 'path') ?? 'PATH';
+  const searchPath = [process.env[pathKey], ...libraryPaths].filter(Boolean).join(delimiter);
+  return { ...process.env, [pathKey]: searchPath };
+}
+
 async function startApi() {
   if (await portIsListening()) return;
   if (!existsSync(python)) throw new Error('Create backend/venv and install backend/requirements.txt before starting the app.');
   if (shutdown.signal.aborted) return;
   const child = spawn(python, ['-m', 'uvicorn', 'main:app', '--host', apiHost, '--port', String(apiPort)], {
-    cwd: backend, stdio: 'inherit', windowsHide: true,
+    cwd: backend, env: apiEnvironment(), stdio: 'inherit', windowsHide: true,
   });
   ownedApi = child;
   child.once('error', error => console.error('[local API]', error.message));

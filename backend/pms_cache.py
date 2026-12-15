@@ -63,6 +63,8 @@ class PMSCache(SnapshotReads, SnapshotSync, EventUpdates, AvailabilityCache, Clo
         scope_parts = [prop.provider, prop.source_id, prop.service_ids, str(prop.timezone), str(prop.history_from)]
         if capabilities(prop.provider).bounded_stays and entity == "reservations" and prop.reservation_future_days != 366:
             scope_parts.append(prop.reservation_future_days)
+        if entity in {"payments", "financial_transactions"} and prop.financial_history_from is not None:
+            scope_parts.append(str(prop.financial_history_from))
         scope = hashlib.sha256(encode(scope_parts).encode()).hexdigest()[:24]
         return f"pms:{{{prop.id}}}:{scope}:{entity}"
 

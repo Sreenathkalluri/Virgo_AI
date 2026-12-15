@@ -62,6 +62,31 @@ class DurableInboxTests(PostgresTestCase):
     def enqueue(self, event_id="delivery"):
         self.service.enqueue_event(self.prop, "reservations", "first", event_id)
 
+    def saved_record(self):
+        with self.store.transaction() as cursor:
+            return cursor.execute("""
+                SELECT payload FROM pms_records WHERE scope = %s AND record_id = 'first'
+            """, (self.scope,)).fetchone()[0]
+
+    def test_snapshot_poll_and_webhook_persist_beyond_cache(self):
+        initial = reservation(self.prop, "first")
+        polled = reservation(self.prop, "first", version="2026-08-02T00:00:00+00:00")
+        changed = reservation(self.prop, "first", version="2026-08-03T00:00:00+00:00", status="canceled")
+        self.adapter.fetch_initial_data.return_value = [[initial]]
+        self.service.sync_entity(self.prop, "reservations")
+        self.assertEqual(self.saved_record(), initial)
+        self.adapter.fetch_incremental_updates.return_value = [[polled]]
+        self.service.poll_entity(self.prop, "reservations")
+        self.assertEqual(self.saved_record(), polled)
+
+        self.store.delete(self.scope)
+        self.adapter.fetch_record.return_value = changed
+        self.enqueue()
+        self.service.drain_events(self.prop)
+        self.assertEqual(self.state()[0], "completed")
+        self.store.delete(self.scope + ":record:first")
+        self.assertEqual(self.saved_record(), changed)
+
     def test_initializes_cache_only_install_and_preserves_events_on_restart(self):
         with self.store.transaction() as cursor:
             cursor.execute("""
@@ -153,6 +178,13 @@ class DurableInboxTests(PostgresTestCase):
                         response = client.post(f"/webhooks/{provider}", json=payload,
                                                headers={"X-PMS-Webhook-Secret": "test"})
                         self.assertEqual(response.status_code, 204, response.text)
+                response = client.post("/webhooks/mews", json={"EnterpriseId": "enterprise", "Events": []},
+                                       headers={"X-PMS-Webhook-Secret": "test"})
+                self.assertEqual(response.status_code, 204, response.text)
+                with self.store.transaction() as cursor:
+                    self.assertEqual(cursor.execute("""
+                        SELECT classification FROM pms_ignored_events WHERE scope = %s
+                    """, (self.service.key(mews, "reservations"),)).fetchall(), [("unsupported",)])
                 with patch.object(self.store, "event_schema_ready", return_value=False):
                     response = client.post("/webhooks/cloudbeds", json=cases[0][1],
                                            headers={"X-PMS-Webhook-Secret": "test"})

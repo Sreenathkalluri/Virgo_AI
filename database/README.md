@@ -2,17 +2,34 @@
 
 PostgreSQL stores authentication records, chat history, expiring PMS data, and pgvector knowledge.
 
-## Setup
+## Fresh installation
 
-1. Create an empty PostgreSQL database.
-2. Enable pgvector on the PostgreSQL server, then run `schema.sql` in pgAdmin
-   Query Tool with a role that can install the extension and create tables and indexes.
-3. Configure the connection privately in `backend/.env`.
-4. Add approved emails administratively, then have users sign up through the app.
+1. Create a PostgreSQL database. Install pgvector on the PostgreSQL server
+   before using the full schema. Use pgvector 0.8 or newer for iterative vector searches.
+2. Run [schema.sql](schema.sql) in that database as its owner. This applies
+   authentication, chat history, PMS storage and knowledge tables in one transaction.
+3. Run [runtime_role.sql](runtime_role.sql) as the database owner. Set the
+   password for `virgo_runtime` separately, for example with psql's
+   `\password virgo_runtime`. Use this restricted login for the API and worker.
+4. Configure the private database and provider settings in
+   [the backend setup guide](../backend/README.md). Add approved email addresses
+   administratively before inviting users to sign up.
 
-The schema creates the authentication and chat history tables, PMS cache tables, and pgvector
-knowledge tables. See the [backend setup](../backend/README.md) for expiry
-settings and worker configuration.
+## Existing or separate databases
+
+For a fresh separate authentication database, run the authentication and chat
+history section of `schema.sql` and then apply the runtime grants. For an existing
+authentication database, use the migrations listed below. For a PMS database, run [postgres_cache.sql](../backend/postgres_cache.sql) and [011_pms_records.sql](../backend/migrations/011_pms_records.sql) as
+its owner, then rerun the runtime grants. These PMS scripts work without
+pgvector. Use these scripts to upgrade an existing PMS database if the server
+cannot load pgvector. Apply [postgres_knowledge.sql](../backend/postgres_knowledge.sql)
+to the PMS database too if you use knowledge indexing.
+
+You can let the backend install the PMS schema by giving it a
+`PMS_MIGRATION_DATABASE_URL` for the same host, database and schema as the
+PMS runtime connection. The application uses its restricted login for regular
+reads and writes. For an existing database, verify the first import with
+`python -m pms_worker --once` from the backend virtual environment.
 
 For an existing installation, apply
 [003_user_profile.sql](../backend/migrations/003_user_profile.sql) to the
@@ -41,22 +58,25 @@ or PostgreSQL client. Point the API and worker to this restricted login.
 Keep the schema owner connection for migrations and use a separate scratch
 database for tests that create schemas.
 
-Before deploying durable PMS webhook processing, apply
-[007_pms_events.sql](../backend/migrations/007_pms_events.sql),
-[008_pms_sync_checkpoints.sql](../backend/migrations/008_pms_sync_checkpoints.sql), and
-[009_pms_integration_pauses.sql](../backend/migrations/009_pms_integration_pauses.sql)
-to the PMS database, then rerun the runtime grants. The
-[PMS architecture and rollout guide](../backend/PMS_ARCHITECTURE.md) covers worker
-configuration, legacy queue draining, and rollback.
+For an older PMS installation, use the current PMS scripts above. They include
+the durable inbox, sync checkpoints, integration pauses and event indexes. The
+worker uses the terminal event index as part of its schema readiness check.
+The [PMS architecture guide](../backend/PMS_ARCHITECTURE.md) describes the
+inbox and rollout sequence.
 
-The existing PMS cache and scheduled reconciliation continue to work during a schema
-rollout. The status response reports `events.schema_ready: false` until the runtime
-login can access all three new tables. Until then, supported webhook deliveries
-receive HTTP 503 so providers can retry rather than losing an acknowledged event.
+The updated inbox records normalized event metadata. Authenticated events
+without an actionable mapping are stored as fingerprints in the observations
+table. Deploy the schema and grants before enabling event processing.
 
-Apply [010_pms_event_observations.sql](../backend/migrations/010_pms_event_observations.sql)
-to record normalized event metadata and retain a fingerprint of authenticated events
-without a supported mapping. Rerun the runtime grants after applying it. Earlier
-event schemas continue accepting supported refreshes. A delivery containing an
-unsupported event receives 503 until the observations table is writable, so a
-mixed delivery can be retried atomically.
+Apply [011_pms_records.sql](../backend/migrations/011_pms_records.sql) to the PMS
+database and rerun the runtime grants. A full property sync populates
+`pms_records` from the latest provider snapshot. Incremental polling and point
+refreshes update those rows in the same transaction as the corresponding cache
+write. Cache expiry does not remove these records. A complete snapshot replaces
+the records for its property and resource scope, and point deletions remove the
+corresponding row. The table contains normalized PMS data.
+
+Check webhook processing under `events` on
+`GET /pms/{property_id}/sync-status`. Actionable deliveries appear in
+`pms_events` and authenticated deliveries without actionable changes appear
+in `pms_ignored_events`, subject to the configured event retention periods.

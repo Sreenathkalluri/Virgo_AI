@@ -1,4 +1,5 @@
 """Background reconciliation and Mews WebSocket consumption."""
+import argparse
 import asyncio
 import logging
 import os
@@ -36,6 +37,26 @@ def log_worker_failure(message, exc):
         logger.warning("%s (%s%s)", message, type(exc).__name__, f", SQLSTATE {sqlstate}" if sqlstate else "")
 
 
+async def sync_with_retries(prop, entities=None, *, force=False):
+    spec = capabilities(prop.provider)
+    pending = spec.resources if entities is None else entities
+    for delay in (*RECONCILE_RETRY_DELAYS, None):
+        service = None
+        try:
+            service = cache()
+            options = {"force": True} if force else {}
+            pending = await asyncio.to_thread(service.sync, prop, entities=pending, **options)
+        except LeaseBusy:
+            pass
+        except (PMSError, StorageError) as exc:
+            log_worker_failure("PMS reconciliation unavailable", exc)
+        if not pending or delay is None:
+            return pending
+        if service is not None:
+            delay = max(delay, adapter_type(prop.provider).retry_after(service.http))
+        await asyncio.sleep(delay)
+
+
 async def reconcile(prop, entities, *, initial_delay=0):
     spec = capabilities(prop.provider)
     interval = prop.reconcile_seconds or max(spec.reconcile_minimum,
@@ -43,21 +64,7 @@ async def reconcile(prop, entities, *, initial_delay=0):
     if initial_delay:
         await asyncio.sleep(initial_delay)
     while True:
-        pending = entities
-        for delay in (*RECONCILE_RETRY_DELAYS, None):
-            service = None
-            try:
-                service = cache()
-                pending = await asyncio.to_thread(service.sync, prop, entities=pending)
-            except LeaseBusy:
-                pass
-            except (PMSError, StorageError) as exc:
-                log_worker_failure("PMS reconciliation unavailable", exc)
-            if not pending or delay is None:
-                break
-            if service is not None:
-                delay = max(delay, adapter_type(prop.provider).retry_after(service.http))
-            await asyncio.sleep(delay)
+        await sync_with_retries(prop, entities)
         await asyncio.sleep(interval)
 
 
@@ -157,9 +164,11 @@ def warm_daily_reservations(prop):
     day = datetime.now(prop.timezone).date()
     service = cache()
     if service.metadata(prop, "reservations")["available"]:
-        PMSQueries(service, prop, allow_stale=True, dashboard=True, warm_daily=True).execute(
-            "get_reservations", {"start": day.isoformat(), "end": (day + timedelta(days=1)).isoformat()},
-        )
+        query = PMSQueries(service, prop, allow_stale=True, dashboard=True, warm_daily=True)
+        window = {"start": day.isoformat(), "end": (day + timedelta(days=1)).isoformat()}
+        query.execute("get_reservations", window)
+        if capabilities(prop.provider).queued_snapshots:
+            query.execute("get_booking_activity", window)
 
 
 async def refresh_daily_reservations(prop):
@@ -282,8 +291,59 @@ async def run_worker():
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+def verify_snapshot(service, prop, entity):
+    meta, pages = service.scan(prop, entity, cached_only=True)
+    today = datetime.now(prop.timezone).date()
+    if not meta["complete"] or not service.current_coverage(prop, entity, meta, today):
+        raise PMSError("incomplete_snapshot")
+    return sum(len(page) for page in pages)
+
+
+async def sync_once(property_id=None, *, force=False):
+    configured = properties()
+    if property_id and property_id not in configured:
+        raise PMSError("unknown_pms_property")
+    selected = (configured[property_id],) if property_id else tuple(configured.values())
+    if not selected:
+        raise PMSError("no_pms_properties_configured")
+    await asyncio.to_thread(verify_production_database_roles)
+    service = cache()
+    try:
+        await asyncio.to_thread(service.store.initialize_event_schema)
+    except StorageError as exc:
+        log_worker_failure("PMS schema initialization failed; check PMS_MIGRATION_DATABASE_URL", exc)
+        return False
+    complete = True
+    for prop in selected:
+        failed = await sync_with_retries(prop, force=force)
+        for entity in capabilities(prop.provider).resources:
+            try:
+                if entity in failed:
+                    meta = await asyncio.to_thread(service.metadata, prop, entity)
+                    raise PMSError(meta["error"] or "sync_deferred")
+                count = await asyncio.to_thread(verify_snapshot, service, prop, entity)
+                logger.info("%s/%s/%s: %d records read from PostgreSQL", prop.provider, prop.id, entity, count)
+            except (PMSError, StorageError) as exc:
+                complete = False
+                log_worker_failure(f"{prop.provider}/{prop.id}/{entity} unavailable", exc)
+    return complete
+
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Run PMS reconciliation")
+    parser.add_argument("--once", action="store_true", help="Sync and verify all configured resource snapshots")
+    parser.add_argument("--property", help="Limit --once to one configured property ID")
+    parser.add_argument("--force", action="store_true", help="Rebuild snapshots even if already fresh")
+    args = parser.parse_args()
+    if (args.property or args.force) and not args.once:
+        parser.error("--property and --force require --once")
     load_environment()
     os.environ.setdefault("PMS_BACKGROUND_WORKER", "1")
     logging.basicConfig(level=logging.INFO)
-    asyncio.run(run_worker())
+    try:
+        if args.once:
+            raise SystemExit(0 if asyncio.run(sync_once(args.property, force=args.force)) else 1)
+        asyncio.run(run_worker())
+    except (PMSError, StorageError) as exc:
+        log_worker_failure("PMS worker unavailable", exc)
+        raise SystemExit(1) from None

@@ -61,19 +61,29 @@ class PostgresStore:
                                has_schema_privilege(current_schema(), 'CREATE')
                     """).fetchone()
                     self.event_schema = self._has_event_schema(cursor)
-                    if None in (entries, items, history) or not self.event_schema:
+                    records = cursor.execute("""
+                        SELECT COALESCE(
+                            has_table_privilege(relation, 'SELECT')
+                            AND has_table_privilege(relation, 'INSERT')
+                            AND has_table_privilege(relation, 'UPDATE')
+                            AND has_table_privilege(relation, 'DELETE'), false)
+                        FROM to_regclass('pms_records') AS records(relation)
+                    """).fetchone()[0]
+                    if None in (entries, items, history) or not self.event_schema or not records:
                         if self.migration_connect:
                             self._migrate_with_owner(cursor)
                         elif can_create:
                             self._apply_schema(cursor)
-                        elif None in (entries, items, history):
-                            raise StorageError("PMS cache schema requires a migration role")
+                        elif None in (entries, items, history) or not records:
+                            raise StorageError("PMS cache setup requires a migration role for schema and record permissions")
                         self.event_schema = self._has_event_schema(cursor)
                 self.initialized = True
 
     @staticmethod
     def _apply_schema(cursor):
-        cursor.execute(Path(__file__).with_name("postgres_cache.sql").read_text(encoding="utf-8"))
+        base = Path(__file__).parent
+        for script in (base / "postgres_cache.sql", base / "migrations" / "011_pms_records.sql"):
+            cursor.execute(script.read_text(encoding="utf-8"))
 
     def _migrate_with_owner(self, runtime):
         target_query = """SELECT current_database(), current_schema(),
@@ -88,7 +98,7 @@ class PostgresStore:
             owner.execute(sql.SQL("SET LOCAL search_path TO {}").format(sql.Identifier(target[1])))
             self._apply_schema(owner)
             tables = ("pms_cache_entries", "pms_cache_items", "pms_daily_metrics", "pms_events",
-                      "pms_sync_checkpoints", "pms_integration_pauses", "pms_ignored_events")
+                      "pms_sync_checkpoints", "pms_integration_pauses", "pms_ignored_events", "pms_records")
             owner.execute(sql.SQL("GRANT SELECT, INSERT, UPDATE, DELETE ON {} TO {}").format(
                 sql.SQL(", ").join(sql.Identifier(target[1], table) for table in tables), sql.Identifier(role),
             ))

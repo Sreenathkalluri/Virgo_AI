@@ -1,21 +1,74 @@
 # Live PMS processing
 
 FastAPI serves the hotel catalog, dashboard and chat from the configured Mews and
-Cloudbeds connections. The PMS APIs are authoritative. PostgreSQL holds normalized,
-expiring records, sync metadata and event identifiers. LangGraph gets bounded tool
+Cloudbeds connections. The PMS APIs are authoritative. PostgreSQL holds normalized provider records, expiring snapshots, sync metadata
+and event identifiers. LangGraph gets bounded tool
 results from Python and Polars. If the native LangGraph runtime cannot load,
 the backend runs the same bounded model and tool steps directly. PostgreSQL supplies the existing user authentication
 and session checks.
 
+## Install the backend
+
+Use Python 3.11 locally or Python 3.12, which the backend container uses.
+From the repository root on Windows, create and install the backend environment:
+
+```powershell
+Set-Location backend
+py -3.11 -m venv venv
+.\venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+On Linux or macOS, run `python3 -m venv venv` from `backend` and use
+`./venv/bin/python` in the commands below. On Windows, if a standalone
+Python command reports `no pq wrapper available` because the bundled DLL is
+blocked, put the installed PostgreSQL `bin` directory on the current
+shell's `PATH`. For example, with a standard PostgreSQL 17 installation:
+
+```powershell
+$env:Path = 'C:\Program Files\PostgreSQL\17\bin;' + $env:Path
+```
+
+The Windows frontend dev launcher already adds compatible PostgreSQL
+installations from Program Files when starting FastAPI.
+
+## How chat answers
+
+Hotel reports read the selected property's PostgreSQL snapshots through scoped
+PMS tools. When a report can be identified directly, the API runs that query
+first and sends its result to the model. For open-ended requests, the model
+selects the tools and writes its answer from their results. Portfolio Chat uses
+each property's authorized results and verified comparisons as inputs to the
+model. General questions can use the model's general knowledge. Property claims
+require PMS results or indexed documents.
+
+Document and similar-booking questions use embeddings to search the selected
+property's indexed corpus. The embedding API key defaults to `LLM_API_KEY`
+when `EMBEDDING_API_KEY` is unset. The default `text-embedding-3-small` model
+uses 1,536 dimensions. An accessible embedding model alone does not supply
+hotel policies. Publish approved documents with `index_knowledge.py` after
+pgvector is working. If vector retrieval fails for an existing corpus, the
+backend can try indexed text retrieval. The model describes missing evidence
+when it cannot support a property-specific answer.
+
+Set `LLM_MODEL` to a model available to the configured key and chat endpoint.
+Restart the API after changing `.env`. For tool-based questions, the shared
+model-call budget is controlled by `CHAT_PROVIDER_TIMEOUT_SECONDS`, which
+defaults to 30. Provider errors are returned as request failures and are not
+saved as chat answers.
+
+The [chat response style guide](CHAT_RESPONSE_STYLE.md) is part of both model
+answer paths. It chooses a Markdown structure for metrics, financial reports,
+comparisons, policies, procedures, general replies, and unavailable data. The
+chat page renders that same structure when printing an answer to PDF.
+
 ## Configure a property
 
-Install `backend/requirements.txt` in the backend virtual environment. Set
-credentials in the backend process environment or in a private dotenv file.
-The API, worker, indexer, and webhook registration script default to
-`backend/.env` for local development. To keep that file outside the repository,
-set `VIRGO_ENV_FILE` to its absolute path before starting those processes.
-Process environment values take precedence over dotenv values. In Azure, use
-the Container Apps Key Vault references described below.
+On a fresh checkout, copy `.env.example` to `.env` in `backend`. Keep any
+existing settings if `.env` is already present. Store credentials in this private
+file, in the process environment, or in the deployment secret manager.
+The API, worker, indexer, and webhook registration script load `backend/.env`
+by default. Set `VIRGO_ENV_FILE` to use a different private file.
+Process environment variables take precedence over the file.
 
 Set `LLM_API_KEY` for chat and optionally `EMBEDDING_API_KEY` for embeddings.
 Embeddings fall back to `LLM_API_KEY`. Keep credential values in the backend
@@ -44,15 +97,27 @@ a valid IANA time zone. For occupancy, configure `room_ids` with the physical
 inventory counted in the denominator. Properties with unassigned, virtual or
 out-of-scope room stays may return unavailable occupancy metrics.
 
-## Set up PostgreSQL in pgAdmin
+## Set up PostgreSQL
 
-For a single database, run [database/schema.sql](../database/schema.sql) in pgAdmin
-Query Tool. Use pgvector 0.8 or newer for iterative vector index scans.
-For separate databases, run the authentication section in the authentication
-database and apply [postgres_knowledge.sql](postgres_knowledge.sql) in the PMS
-database if you use pgvector indexing. The API and worker initialize the PMS
-cache and webhook tables during startup.
-Set `PMS_DATABASE_URL` to the same PMS database in the API and worker processes.
+For a fresh single database, run [database/schema.sql](../database/schema.sql)
+as the database owner, then run [database/runtime_role.sql](../database/runtime_role.sql)
+and set a password on the restricted `virgo_runtime` login. The full schema
+requires pgvector on the server. See the [database setup guide](../database/README.md)
+for upgrading an existing database or using separate databases.
+
+Set the following connections in the private backend configuration. URL-encode
+reserved password characters if you use a connection URI.
+
+| Setting | Connection |
+| --- | --- |
+| `DATABASE_URL` | Restricted application login for authentication and chat history. The PMS worker also uses it by default. |
+| `PMS_DATABASE_URL` | Optional restricted login for a separate PMS database. The API and worker must target the same PMS database and schema. |
+| `PMS_MIGRATION_DATABASE_URL` | Schema-owner login for the PMS database and schema. Set it if the app should install or upgrade PMS tables at startup. A database owner can also apply the SQL and grants directly. |
+
+Initialize the schema before importing. If startup reports that the PMS schema
+is unavailable, check that the schema-owner and runtime connections target
+the same database and schema and that the runtime role has access to the
+PMS tables.
 
 PMS snapshots and booking profiles default to six hours, controlled by
 `PMS_CACHE_TTL_SECONDS`. Knowledge corpora default to seven days, controlled by
@@ -89,6 +154,31 @@ startup. To run it separately, set `PMS_BACKGROUND_WORKER=0` in the API processe
 and run `python -m pms_worker` from `backend` with `PMS_BACKGROUND_WORKER=1` in
 the worker process. The standalone command defaults the setting to `1` when it is
 unset. All processes share the same PostgreSQL database.
+
+From `backend`, verify the first import before opening the dashboard:
+
+```powershell
+.\venv\Scripts\python.exe -m pms_worker --once
+```
+
+`PMS_PROPERTIES` must contain at least one enabled property. The empty example
+registry is a placeholder. Each hotel's `source_id` is its Cloudbeds property ID
+or Mews enterprise ID, `token_env` names a private credential variable, and
+`emails` identifies the app accounts that can see the hotel. Mews also needs
+`MEWS_CLIENT_TOKEN`. If the command returns `no_pms_properties_configured`,
+check the saved backend environment file and any process-level overrides.
+
+The command uses the provider registry to import and read back reservations,
+guests, rooms, services, payments and financial transactions for each configured
+property. It can reuse an already fresh snapshot. It prints per-dataset counts,
+including valid empty datasets, and exits
+with an error if a dataset cannot be verified. Use `--property <property_id>`
+to check one hotel and add `--force` to rebuild its published snapshots.
+The provider's permissions and each property's configured date and service
+coverage determine which records are returned. Large histories may take several
+minutes while the worker honors provider rate limits. An all-dataset success
+exits with code 0. `--once` does not leave a worker running. The continuous
+worker refreshes provider-specific dashboard reports and availability.
 
 Set `PMS_BACKGROUND_READS=1` on API processes that have a separate worker. This
 setting defaults to the local `PMS_BACKGROUND_WORKER` value and is enabled in the
@@ -354,7 +444,11 @@ reservation lookups expose status, dates and a guest-link flag. Tool results omi
 direct guest identifiers, contact details and raw payloads. Free-text input
 masking handles common identifiers and contact fields. Keep sensitive data out
 of user-entered prompts and disable request body capture at ingress and APM.
-Browser conversations are held in memory until reload.
+To see an authorized guest's name, email, or phone in Chat, ask
+`Show customer details for Guest ID <PMS ID>` while viewing one property.
+The app looks up that exact guest in the PMS and displays the available fields
+beside the answer. Contact details are excluded from model requests, saved chat
+history, and printed PDFs.
 
 Run `python -m unittest discover -s tests` from `backend` after installing
 `requirements-dev.txt`. Set `PMS_POSTGRES_TESTS=1` and point

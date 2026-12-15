@@ -6,15 +6,13 @@ from typing import TypedDict
 
 from fastapi import HTTPException
 from chat_latency import provider_budget
-from chat_partial_answer import partial_answer
 from pms_queries import tool_definitions
-from llm import complete_message
+from llm import ANSWER_STYLE, complete_message
 
 from operational_settings import operational_settings
 
 MAX_ROUNDS = operational_settings().CHAT_MAX_ROUNDS
 MAX_TOOL_CALLS = operational_settings().CHAT_MAX_TOOL_CALLS
-SCOPE_MESSAGE = "I can only answer questions about the selected hotel's stored data."
 SYSTEM_PROMPT = """Answer only questions about the selected hotel using the supplied tools.
 Call tools before stating hotel facts. For unrelated questions, reply exactly:
 I can only answer questions about the selected hotel's stored data.
@@ -37,23 +35,15 @@ class GraphRuntimeUnavailable(Exception):
     """LangGraph could not import its native dependencies."""
 
 
-def chat_nodes(hotel_id, snapshot_date, definitions, tool_executor):
+def chat_nodes(hotel_id, snapshot_date, definitions, tool_executor, *, require_tool=False):
     def model_node(state: ChatState):
         final_round = state['rounds'] >= MAX_ROUNDS or len(state['trace']) >= MAX_TOOL_CALLS
-        try:
-            message, model = complete_message(
-                state['messages'], tools=definitions,
-                tool_choice='none' if final_round else 'auto',
-            )
-        except HTTPException as exc:
-            if state['trace'] and (exc.status_code == 429 or exc.status_code >= 500):
-                answer = partial_answer(state['trace'], empty=None)
-                if answer:
-                    return {'result': {'answer': answer, 'tools_used': state['trace']}}
-            if exc.status_code != 504:
-                raise
-            return {'result': {'answer': partial_answer(state['trace']), 'tools_used': state['trace'],
-                               'scope_refusal': True, 'model_unavailable': True}}
+        tool_choice = 'auto'
+        if final_round:
+            tool_choice = 'none'
+        elif require_tool and not state['rounds']:
+            tool_choice = 'required'
+        message, model = complete_message(state['messages'], tools=definitions, tool_choice=tool_choice)
         return {'messages': [*state['messages'], message], 'model_name': model,
                 'final_round': final_round}
 
@@ -106,10 +96,10 @@ def chat_nodes(hotel_id, snapshot_date, definitions, tool_executor):
         if not isinstance(content, str) or not content.strip():
             raise HTTPException(502, 'Model returned no answer.')
         trace = state['trace']
-        refused = not trace or bool(re.match(
+        refused = bool(re.match(
             r'^i can only answer questions\b', content.strip(), re.IGNORECASE))
         return {'result': {
-            'answer': SCOPE_MESSAGE if refused else content.strip(),
+            'answer': content.strip(),
             'scope_refusal': refused, 'model': state['model_name'],
             'tools_used': trace,
         }}
@@ -117,7 +107,7 @@ def chat_nodes(hotel_id, snapshot_date, definitions, tool_executor):
     return model_node, next_step, tools_node, respond_node
 
 
-def build_chat_graph(hotel_id, snapshot_date, definitions, tool_executor):
+def build_chat_graph(hotel_id, snapshot_date, definitions, tool_executor, *, require_tool=False):
     """Bind trusted scope to a fresh graph, with no shared state or checkpointer."""
     try:
         from langgraph.graph import END, START, StateGraph
@@ -125,7 +115,7 @@ def build_chat_graph(hotel_id, snapshot_date, definitions, tool_executor):
         raise GraphRuntimeUnavailable() from None
 
     model_node, next_step, tools_node, respond_node = chat_nodes(
-        hotel_id, snapshot_date, definitions, tool_executor,
+        hotel_id, snapshot_date, definitions, tool_executor, require_tool=require_tool,
     )
     builder = StateGraph(ChatState)
     builder.add_node('model', model_node)
@@ -138,13 +128,14 @@ def build_chat_graph(hotel_id, snapshot_date, definitions, tool_executor):
     return builder.compile()
 
 
-@provider_budget()
+@provider_budget(operational_settings().CHAT_PROVIDER_TIMEOUT_SECONDS)
 def run_chat(question, hotel_id, snapshot_date, *, tool_executor, history=(),
-             definitions=None, system_prompt=SYSTEM_PROMPT):
+             definitions=None, system_prompt=SYSTEM_PROMPT, require_tool=False):
     """Execute the bounded model and property-scoped tool cycle."""
     messages = [
         {'role': 'system', 'content': system_prompt
-         + f'\nSelected hotel: {hotel_id}. Snapshot date: {snapshot_date}.'},
+         + f'\nSelected hotel: {hotel_id}. Snapshot date: {snapshot_date}.'
+         + '\n\n' + ANSWER_STYLE},
         *history,
         {'role': 'user', 'content': question},
     ]
@@ -155,10 +146,10 @@ def run_chat(question, hotel_id, snapshot_date, *, tool_executor, history=(),
         'model_name': '', 'final_round': False, 'result': {},
     }
     try:
-        graph = build_chat_graph(*scope)
+        graph = build_chat_graph(*scope, require_tool=require_tool)
     except GraphRuntimeUnavailable:
         # Run the same nodes directly when the graph dependency cannot be loaded.
-        model_node, next_step, tools_node, respond_node = chat_nodes(*scope)
+        model_node, next_step, tools_node, respond_node = chat_nodes(*scope, require_tool=require_tool)
         for _ in range(MAX_ROUNDS + 1):
             state.update(model_node(state))
             if state['result']:

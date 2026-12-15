@@ -41,14 +41,13 @@ class ToolTests(unittest.TestCase):
         executor.assert_not_called()
 
     @patch("orchestrator.complete_message")
-    def test_unchecked_general_knowledge_answer_is_replaced(self,complete):
+    def test_general_question_uses_the_model_without_hotel_tools(self,complete):
         executor=MagicMock()
         for question in ("What is AI?", "What is Gen-AI?", "Write Python code"):
             with self.subTest(question=question):
                 complete.return_value=({"role":"assistant","content":"An unchecked general answer."},"test")
                 result=run_chat(question,"hotel-001","2026-10-21",tool_executor=executor)
-                self.assertIn("only answer questions",result["answer"])
-                self.assertNotIn("unchecked general answer",result["answer"])
+                self.assertEqual(result["answer"], "An unchecked general answer.")
         executor.assert_not_called()
 
     @patch("orchestrator.complete_message")
@@ -64,7 +63,7 @@ class ToolTests(unittest.TestCase):
             ({'role':'assistant','content':"I can only answer questions supported by this property's imported Cloudbeds data. I searched for RAG."},'test')]
         result=run_chat('What is RAG?','real-hotel','2026-11-02',tool_executor=MagicMock(
             return_value={'chunks':[{'text':'irrelevant room','source':{'endpoint':'getRooms'}}]}))
-        self.assertEqual(result['answer'],"I can only answer questions about the selected hotel's stored data.")
+        self.assertIn("this property's imported Cloudbeds data", result["answer"])
         self.assertTrue(result['scope_refusal'])
         self.assertEqual(len(result['tools_used']),1)
 
