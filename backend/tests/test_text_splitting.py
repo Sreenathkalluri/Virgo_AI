@@ -1,6 +1,6 @@
 import unittest
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from text_splitting import SPLITTER, split_record_text
+from knowledge_base.text_splitting import SPLITTER, split_record_text
 
 
 class RecursiveSplittingTests(unittest.TestCase):

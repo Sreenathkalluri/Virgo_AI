@@ -1,0 +1,45 @@
+name: Backend verification
+
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: virgo_test
+          POSTGRES_PASSWORD: virgo_test
+          POSTGRES_DB: virgo_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U virgo_test -d virgo_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      APP_ENV: development
+      PMS_PROPERTIES: '{}'
+      PMS_BACKGROUND_WORKER: '0'
+      PMS_POSTGRES_TESTS: '1'
+      PMS_TEST_DATABASE_URL: postgresql://virgo_test:virgo_test@127.0.0.1:5432/virgo_test
+      DATABASE_URL: postgresql://virgo_test:virgo_test@127.0.0.1:5432/virgo_test
+      PMS_DATABASE_URL: postgresql://virgo_test:virgo_test@127.0.0.1:5432/virgo_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m unittest discover -s tests -v
+      - run: docker build -t virgo-backend:verification .

@@ -1,29 +1,48 @@
 """HTTP entry points for the temporary PMS layer."""
 import json
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from time import perf_counter
 
-from postgres_errors import LeaseBusy
-from postgres_store import StorageError
+from storage.postgres_errors import LeaseBusy
+from storage.postgres_store import StorageError
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from api_dependencies import require_admin, require_user
-from operational_settings import operational_settings
-from pms_adapters import ADAPTERS, capabilities
-from pms_webhook import IgnoredWebhook, InvalidWebhook
-from pms_cache import cache
-from pms_config import PMSError, authorized_property, properties
-from pms_event_bus import publish
-from pms_event_inbox import health as event_health
-from pms_queries import PMSQueries
-from pms_worker import sync_with_retries
-from pms_metrics import METRICS
+from accounts.api_dependencies import require_admin, require_user
+from config.operational_settings import operational_settings
+from pms.providers.pms_adapters import ADAPTERS, adapter_type, capabilities
+from pms.events.pms_webhook import IgnoredWebhook, InvalidWebhook
+from pms.snapshots.pms_cache import cache
+from pms.pms_config import PMSError, authorized_property, properties
+from pms.reporting.pms_daily_history import HISTORICAL_FIELDS, save_history
+import pms.snapshots.pms_cache_common as pms_cache_common
+from pms.events.pms_event_bus import publish
+from pms.events.pms_event_inbox import health as event_health
+from pms.reporting.pms_queries import PMSQueries
+from pms.pms_record_storage import record_statement, records_table
+from pms.pms_worker import sync_with_retries
+from pms.pms_metrics import METRICS
 
 router = APIRouter()
 DEFERRED_REPORT_ERRORS = {"summary_refresh_pending", "cache_warming", "financial_history_warming"}
+FINANCIAL_REPORT_ENTITIES = {"calculate_revenue": "financial_transactions", "get_payment_summary": "payments"}
+
+
+def refresh_dashboard_datasets(service, prop, datasets):
+    key = f"{service.key(prop, 'reservations')}:dashboard-dataset-refresh"
+    try:
+        with service.store.lock(key, timeout=300, blocking=False) as lease:
+            today = pms_cache_common.now().astimezone(prop.timezone).date()
+            overdue = service.dashboard_sync_candidates(prop, today)
+            for entity in datasets:
+                if entity in overdue:
+                    lease.renew(300)
+                    service.sync(prop, entities=(entity,))
+    except (LeaseBusy, PMSError, StorageError):
+        # The next dashboard check can retry without losing its published report.
+        return
 
 
 def warm_requested_dashboard(service, prop, day, tools):
@@ -33,11 +52,30 @@ def warm_requested_dashboard(service, prop, day, tools):
             query = PMSQueries(service, prop, allow_stale=True, dashboard=True, warm_daily=True,
                                cached_only=service.background_reads, use_history=False)
             window = {"start": day.isoformat(), "end": (day + timedelta(days=1)).isoformat()}
+            results = {}
             for tool in tools:
                 lease.renew(300)
-                query.execute(tool, {} if tool == "get_room_inventory" else window)
+                entity = FINANCIAL_REPORT_ENTITIES.get(tool)
+                if entity and not service.background_reads:
+                    meta = service.metadata(prop, entity)
+                    if not service.current_coverage(prop, entity, meta, day):
+                        service.sync(prop, entities=(entity,))
+                results[tool] = query.execute(tool, {} if tool == "get_room_inventory" else window)
+            checked_at = pms_cache_common.now()
+            if day < checked_at.astimezone(prop.timezone).date():
+                save_history(service.store, prop, day, checked_at,
+                             {tool: result for tool, result in results.items() if tool in HISTORICAL_FIELDS},
+                             archive_stale=True)
     except (LeaseBusy, PMSError, StorageError):
         # Scheduled reconciliation and the next dashboard read can retry.
+        return
+
+
+def archive_displayed_dashboard(service, prop, day, results):
+    try:
+        save_history(service.store, prop, day, pms_cache_common.now(), results, archive_stale=True)
+    except (PMSError, StorageError):
+        # A transient archival failure can be retried without losing the displayed report.
         return
 
 
@@ -46,7 +84,12 @@ def sync(property_id: str, tasks: BackgroundTasks, user=Depends(require_admin)):
     prop = authorized_property(property_id, user)
     service = cache()
     service.store.ping()
-    tasks.add_task(sync_with_retries, prop, force=True)
+    if service.background_reads:
+        service.enqueue_snapshot_refreshes(prop, capabilities(prop.provider).resources, force=True)
+    else:
+        tasks.add_task(sync_with_retries, prop, force=True)
+    from config.observability import audit_event
+    audit_event("manual_pms_sync", user, property_id=prop.id)
     return {"accepted": True, "property_id": prop.id}
 
 
@@ -57,6 +100,49 @@ def status(property_id: str, user=Depends(require_user)):
     service = cache()
     return {"property_id": prop.id, "provider": prop.provider, "entities": service.status(prop),
             "events": event_health(service, prop)}
+
+
+@router.get("/hotels/{hotel_id}/bills/summary")
+def bills_summary(hotel_id: str, start: date, end: date, user=Depends(require_user)):
+    prop = authorized_property(hotel_id, user)
+    if "bills" not in capabilities(prop.provider).resources:
+        raise HTTPException(404, "Bill reporting is unavailable for this property.")
+    if not 0 < (end - start).days <= 366:
+        raise HTTPException(422, "Invalid billing date range.")
+    return read_bill_summary(cache(), prop, start, end)
+
+
+def read_bill_summary(service, prop, start, end):
+    meta = service.metadata(prop, "bills")
+    cutoff = meta.get("polled_through") or meta.get("reconciled_at")
+    coverage_from = meta.get("coverage_from")
+    covered = (meta.get("available") and cutoff and coverage_from and start.isoformat() >= coverage_from
+               and end - timedelta(days=1) <= datetime.fromisoformat(cutoff).astimezone(prop.timezone).date())
+    summary = None
+    if covered:
+        key = service.key(prop, "bills")
+        with service.store.transaction() as cursor:
+            summary = cursor.execute(record_statement(records_table(prop.provider, "bills"), """
+                WITH snapshot AS (
+                    SELECT entry.name FROM pms_cache_entries AS entry
+                    JOIN pms_cache_items AS rev ON rev.entry_id = entry.id AND rev.field = '@revision'
+                    WHERE entry.name = %s AND rev.value = %s AND entry.expires_at > statement_timestamp()
+                ), grouped AS (
+                    SELECT COALESCE(payload ->> 'status', 'unspecified') AS status, count(*) AS total
+                    FROM {records} AS bills JOIN snapshot ON snapshot.name = bills.scope
+                    WHERE (payload ->> 'created_at')::timestamptz >= %s
+                        AND (payload ->> 'created_at')::timestamptz < %s
+                    GROUP BY 1
+                )
+                SELECT (SELECT COALESCE(sum(total), 0)::bigint FROM grouped),
+                       (SELECT COALESCE(jsonb_object_agg(status, total), '{{}}'::jsonb) FROM grouped)
+                FROM snapshot
+            """), (key, meta["snapshot_revision"], datetime.combine(start, time.min, prop.timezone),
+                  datetime.combine(end, time.min, prop.timezone))).fetchone()
+    return {"basis": "bill_creation_date", "start": start, "end": end, "asOf": cutoff,
+            "count": summary[0] if summary else None, "byStatus": summary[1] if summary else {},
+            "status": {**meta, "available": summary is not None, "complete": bool(summary and meta.get("complete"))},
+            "outstandingBalance": {"available": False, "reason": "verified_balance_source_unavailable"}}
 
 
 def public_integration(prop):
@@ -167,11 +253,14 @@ def dashboard_from_body(body: DashboardRequest, tasks: BackgroundTasks, user=Dep
 def dashboard(hotel_id: str, snapshot_date: date, user=Depends(require_user), tasks: BackgroundTasks = None):
     prop = authorized_property(hotel_id, user)
     spec = capabilities(prop.provider)
-    defer = spec.queued_snapshots and tasks is not None
-    query = PMSQueries(cache(), prop, allow_stale=True, dashboard=True, cached_only=defer, defer_daily=defer)
+    service = cache()
     if snapshot_date == date.max:
         raise HTTPException(422, "Invalid reporting date.")
     today = datetime.now(prop.timezone).date()
+    defer_daily = tasks is not None and (spec.queued_snapshots or service.background_reads)
+    defer = defer_daily or (tasks is not None and snapshot_date == today)
+    query = PMSQueries(service, prop, allow_stale=True, dashboard=True, cached_only=defer, defer_daily=defer_daily,
+                       batch_history=snapshot_date < today)
     is_future = snapshot_date > today
     args = {"start": snapshot_date.isoformat(), "end": (snapshot_date + timedelta(days=1)).isoformat()}
     retrieval_ms = {}
@@ -209,8 +298,19 @@ def dashboard(hotel_id: str, snapshot_date: date, user=Depends(require_user), ta
         financial[label] = (query.execute(tool, args) if meta.get("available")
                             else query.history(tool, snapshot_date) or {"data": meta})
         track_pending(tool, financial[label])
+        if (defer and snapshot_date == today and spec.queued_snapshots and not service.background_reads
+                and not meta.get("writing") and not service.current_coverage(prop, entity, meta, today)
+                and tool not in pending):
+            pending.append(tool)
         retrieval_ms[label] = round((perf_counter() - started) * 1000, 2)
     occupancy = retrieve("occupancy", "get_occupancy")
+    bill_activity = {}
+    if not is_future and "bills" in spec.resources:
+        try:
+            bill_activity["billActivity"] = read_bill_summary(service, prop, snapshot_date, snapshot_date + timedelta(days=1))
+        except (PMSError, StorageError):
+            bill_activity["billActivity"] = {"count": None, "byStatus": {},
+                                             "status": {"available": False, "error": "pms_cache_unavailable"}}
     movements = reservations.get("movements", {})
     operational = ({"operationalOccupancy": retrieve("operationalOccupancy", "get_operational_occupancy")}
                    if spec.operational_occupancy and snapshot_date == today else {})
@@ -225,16 +325,44 @@ def dashboard(hotel_id: str, snapshot_date: date, user=Depends(require_user), ta
             availability_sync["availabilitySync"] = query.cache.night_availability_sync_status(prop, snapshot_date)
         except (PMSError, StorageError):
             availability_sync["availabilitySync"] = "unavailable"
+    syncing_datasets = ()
+    if tasks is not None:
+        try:
+            syncing_datasets = tuple(service.dashboard_sync_candidates(prop, today))
+            if syncing_datasets:
+                if service.background_reads:
+                    service.enqueue_snapshot_refreshes(prop, syncing_datasets)
+                else:
+                    tasks.add_task(refresh_dashboard_datasets, service, prop, syncing_datasets)
+        except (PMSError, StorageError):
+            syncing_datasets = ()
     if pending:
         # The availability worker already drains its queue when enabled.
         if query.cache.background_reads and not prop.room_ids and spec.provider_availability:
             pending = [tool for tool in pending if tool != "get_occupancy"]
+        if query.cache.background_reads and adapter_type(prop.provider).reservation_activity_supported:
+            pending = [tool for tool in pending if tool != "get_booking_activity"]
         if pending:
             tasks.add_task(warm_requested_dashboard, query.cache, prop, snapshot_date, pending)
-    return {**operational, **cloudbeds_report, **availability_sync, "liveUpdates": True, "retrievalMs": retrieval_ms,
+    if tasks is not None and snapshot_date < today:
+        evaluated = {"get_reservations": reservations, "get_booking_activity": bookings, "get_occupancy": occupancy}
+        for label, tool in (("revenue", "calculate_revenue"), ("payments", "get_payment_summary")):
+            if label in financial:
+                evaluated[tool] = financial[label]
+        snapshots = {tool: result for tool, result in evaluated.items()
+                     if (result.get("data") or {}).get("available")
+                     and (result["data"].get("source") != "daily_history")}
+        if snapshots:
+            tasks.add_task(archive_displayed_dashboard, service, prop, snapshot_date, snapshots)
+    return {**operational, **cloudbeds_report, **availability_sync, **bill_activity,
+            "liveUpdates": True, "retrievalMs": retrieval_ms,
+            "syncingDatasets": syncing_datasets,
             "integration": public_integration(prop),
             "date": snapshot_date, "reportingToday": today, "reportingTimeZone": str(prop.timezone),
-            "bookingActivity": {"count": bookings.get("count"), "status": bookings.get("data", bookings)},
+            "bookingActivity": {"count": bookings.get("activity_count", bookings.get("count")),
+                                "createdCount": bookings.get("created_count", bookings.get("count")),
+                                "modifiedCount": bookings.get("modified_count"),
+                                "status": bookings.get("data", bookings)},
             "roomInventory": inventory,
             "isFuture": is_future, "occupancyBasis": occupancy.get("basis"), "occupancyScope": occupancy.get("scope_label"), "kpis": {
         "occupancyToday": occupancy.get("booked_occupancy_percent"),
@@ -247,6 +375,7 @@ def dashboard(hotel_id: str, snapshot_date: date, user=Depends(require_user), ta
         "averageStayNights": reservations.get("average_scheduled_stay_nights"),
     }, "financial": {label: {"totals": result.get("totals"), "basis": result.get("basis"),
                               "roomRevenue": result.get("room_revenue"),
+                              **({"classifiedRefunds": result["classified_refunds"]} if "classified_refunds" in result else {}),
                               "count": result.get("count"), "status": result.get("data", result)}
                     for label, result in financial.items()},
     "arrivalsToday": movements.get("arrivals"), "departuresToday": movements.get("departures"),

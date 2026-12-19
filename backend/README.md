@@ -1,5 +1,9 @@
 # Live PMS processing
 
+See [the enterprise readiness report](ENTERPRISE_READINESS.md) for the
+architecture assessment, regression and recovery evidence, performance
+measurements, configuration changes, and remaining production acceptance gates.
+
 FastAPI serves the hotel catalog, dashboard and chat from the configured Mews and
 Cloudbeds connections. The PMS APIs are authoritative. PostgreSQL holds normalized provider records, expiring snapshots, sync metadata
 and event identifiers. LangGraph gets bounded tool
@@ -7,16 +11,42 @@ results from Python and Polars. If the native LangGraph runtime cannot load,
 the backend runs the same bounded model and tool steps directly. PostgreSQL supplies the existing user authentication
 and session checks.
 
+## Backend layout
+
+| Location | Responsibility |
+| --- | --- |
+| `main.py` and `routes/` | FastAPI startup and HTTP, webhook, and WebSocket handlers |
+| `accounts/` | Authentication, authorization, and request security |
+| `config/` | Environment loading and runtime settings |
+| `chat/` | Chat orchestration, prompts, and conversation history |
+| `knowledge_base/` | Document indexing, embeddings, and retrieval |
+| `pms/` | Property configuration, resource definitions, and background worker |
+| `pms/providers/` | Mews and Cloudbeds clients, pagination, and normalization |
+| `pms/snapshots/` | Record synchronization, cached reads, and dashboard snapshots |
+| `pms/events/` | Webhook parsing, durable inbox, and event delivery |
+| `pms/reporting/` | PMS queries, reports, and historical snapshots |
+| `storage/` and `migrations/` | PostgreSQL transactions, leases, and schema upgrades |
+
+Launch FastAPI with `uvicorn main:app` and the worker with `python -m pms_worker`
+from this directory. Operator scripts remain executable from the backend root.
+
 ## Install the backend
 
-Use Python 3.11 locally or Python 3.12, which the backend container uses.
+Use Python 3.12 locally to match the backend container and CI. `requirements.txt`
+lists supported direct dependencies; `requirements.lock` pins the complete tested
+dependency set used by local installs, CI, and the container image.
 From the repository root on Windows, create and install the backend environment:
 
 ```powershell
 Set-Location backend
-py -3.11 -m venv venv
-.\venv\Scripts\python.exe -m pip install -r requirements.txt
+py -3.12 -m venv venv
+.\venv\Scripts\python.exe -m pip install -r requirements.lock
 ```
+
+When intentionally changing Python dependencies, update `requirements.txt`,
+resolve it in a clean environment on Python 3.12, then regenerate
+`requirements.lock` with `python -m pip freeze`. Commit both files so local
+development, CI, and Docker continue to install the same versions.
 
 On Linux or macOS, run `python3 -m venv venv` from `backend` and use
 `./venv/bin/python` in the commands below. On Windows, if a standalone
@@ -75,8 +105,10 @@ Embeddings fall back to `LLM_API_KEY`. Keep credential values in the backend
 environment and use environment variable names in the property registry.
 Use the existing Cloudbeds token and Mews client
 and access tokens where applicable. An operator can configure a distinct
-`token_env` per property. The allowed `emails` are existing authenticated account
-emails. Users only see properties assigned to their email.
+`token_env` per property. The `emails` list controls which accounts can access
+each property. Account registration is open and does not send or require an
+email verification message; an account only sees a hotel after its email is
+listed in that property's `PMS_PROPERTIES` entry.
 
 ```dotenv
 # Optional: separate database for PMS and knowledge; defaults to the auth connection.
@@ -134,11 +166,11 @@ Webhook events can still trigger updates between polls. The initial reservation
 scan includes three extra days at the far end so crossing midnight does not
 force a full reload. Dashboards can show the last saved counts during throttling.
 
-Cache and vector tables are unlogged. Their rows can reside on disk, and a
-PostgreSQL crash or failover can invalidate the cache. Keep cache tables out of
-backups, restrict database access and use a private encrypted connection.
-Reconciliation repopulates PMS data from the providers. Republish knowledge
-documents after expiry or cache loss.
+PMS snapshot and vector cache tables are unlogged and can be cleared by a
+PostgreSQL crash or failover. Normalized rows in `pms_records` and daily totals
+in `pms_daily_metrics` are logged PostgreSQL data. After cache loss, the worker
+rebuilds snapshots from the PMS and the UI shows saved daily totals where
+available. Republish knowledge documents after expiry or cache loss.
 
 For debugging, start with `pms_cache.py` for configuration and property scoping.
 The `pms_cache_reads.py`, `pms_cache_sync.py`, `pms_cache_events.py`, and
@@ -160,6 +192,11 @@ From `backend`, verify the first import before opening the dashboard:
 ```powershell
 .\venv\Scripts\python.exe -m pms_worker --once
 ```
+
+Each enabled property needs a `history_from` date. Set `PMS_DEFAULT_HISTORY_FROM`
+on the API and worker if properties without their own date should share a start
+date. When upgrading an existing deployment that relied on the former implicit
+start date, set `PMS_DEFAULT_HISTORY_FROM=2024-01-01` to keep its existing snapshot scopes.
 
 `PMS_PROPERTIES` must contain at least one enabled property. The empty example
 registry is a placeholder. Each hotel's `source_id` is its Cloudbeds property ID
@@ -222,11 +259,10 @@ five-minute cleanup. Apply [006_chat_history_retention.sql](migrations/006_chat_
 to index the cleanup on existing databases.
 
 1. **Start reconciliation.** The worker loads the property registry and starts
-   a reservation task for each property. For Mews, the worker runs financial
-   transactions and payments independently of room, service and guest sync.
-   Cloudbeds uses one task for those remaining entities. Each task runs immediately,
-   then waits `PMS_RECONCILE_SECONDS` after each pass. The default is 300 seconds
-   and the minimum is 30 seconds.
+   provider-declared reconciliation groups for each property. Each group starts
+   after its configured delay and waits the property or provider interval after
+   each pass. Datasets within a group share the process-wide
+   `PMS_RECONCILE_CONCURRENCY` limit across all properties.
    Empty or expired PostgreSQL snapshots are rebuilt automatically at startup.
    Failed datasets are retried after 15, 30 and 60 seconds. Mews can extend
    that wait with its rate-limit response. After four attempts, the worker
@@ -238,11 +274,11 @@ to index the cleanup on existing databases.
    previously published snapshot in place and records an error. Missing snapshots,
    including after a database crash, rebuild from the provider.
 3. **Poll for updates.** Eligible Cloudbeds reservation snapshots use
-   `modifiedFrom` and `modifiedTo`. Eligible Mews reservation, guest, payment
-   and financial transaction snapshots use `UpdatedUtc`. The poll starts two
+   `modifiedFrom` and `modifiedTo`. Eligible Mews reservation, guest, payment,
+   bill and financial transaction snapshots use provider update checkpoints. The poll starts two
    minutes before the last successful checkpoint, or before the full refresh
-   start time if the snapshot has no checkpoint yet. Pages are applied as they
-   arrive, and the checkpoint advances only after the entire poll succeeds.
+   start time if the snapshot has no checkpoint yet. The worker deduplicates
+   pages by record ID and commits the resulting changes and checkpoint together.
    Snapshots that age past the freshness window are rebuilt. Other entities
    refresh by rebuilding their snapshots once due.
 4. **Recover from a failed Mews poll.** The first failed poll sets
@@ -258,6 +294,53 @@ to index the cleanup on existing databases.
    before changing the published revision. Failed fetches are rescheduled.
    Pending events mark coverage incomplete. Scheduled reconciliation also runs
    when there are no events.
+
+Both providers use reconciliation and event delivery together. Polling recovers
+missed, delayed, or unsupported webhook events; webhooks are not a substitute
+for a running worker. Cloudbeds reservation updates are polled incrementally
+every five minutes by default. Other Cloudbeds datasets have no incremental
+endpoint here: the worker checks every five minutes and rebuilds their full
+snapshot after the 15-minute freshness window. Mews reservations, guests,
+payments, bills, and financial transactions use incremental polling every ten
+minutes by default. Its rooms and services use full snapshots when due. Mews
+also uses its WebSocket by default and can receive General Webhooks through the
+configured public ingress. Set `PMS_MEWS_WEBSOCKET=0` to disable the socket
+while keeping polling and webhooks.
+
+Cloudbeds webhook deliveries and Mews events enter the same durable PostgreSQL
+inbox. The worker fetches each changed record from its provider, updates its
+logged normalized record and the current snapshot, then publishes a revision.
+The dashboard receives that revision over its own WebSocket and reloads through
+the HTTP API; periodic HTTP refresh is the fallback. `pms_records` is the
+normalized durable record store; `pms_cache_entries` is the expiring read cache
+used by dashboard and chat queries. A pull request transfers code, not a
+developer's `.env`, database, provider credentials, or PMS data.
+
+### Bring a fresh checkout to the same data state
+
+1. Install PostgreSQL with pgvector and apply [the database schema](../database/README.md).
+   Configure the private backend `.env` with database access, real provider
+   credentials, and `PMS_PROPERTIES`. The example's empty `PMS_PROPERTIES='{}'`
+   intentionally starts no property sync.
+2. Point the API and worker at the same database and schema. For a restricted
+   runtime role, set `PMS_MIGRATION_DATABASE_URL` to the schema-owner connection
+   or apply the PMS migrations and grants before startup.
+3. From `backend`, run `python -m pms_worker --once --force`. Wait for a verified
+   record count for every configured property and dataset. Historical datasets
+   start at each property's `history_from` date; Mews reservations also use the
+   configured future window.
+4. Keep one worker running with `PMS_BACKGROUND_WORKER=1`, or run a separate
+   `python -m pms_worker` process. With a separate worker, set
+   `PMS_BACKGROUND_WORKER=0` on API processes and keep `PMS_BACKGROUND_READS=1`.
+5. Confirm `/pms/{property_id}/sync-status` reports complete snapshots without
+   errors or pending events, then open the UI. A new developer needs private
+   credentials and network access to the shared database, or must run the
+   initial provider import into a database they control. Git cannot deliver
+   runtime secrets or database rows.
+
+For local frontend setup, use Node 24, run `npm ci` from `virgo-ui`, then
+`npm run dev`. The committed `package-lock.json` keeps the UI dependency tree
+consistent across contributors.
 
 The dashboard opens an authenticated WebSocket on
 `/hotels/{hotel_id}/dashboard/live?snapshot_date=YYYY-MM-DD`. It sends an
@@ -341,10 +424,12 @@ application role cannot do.
 ## Deploy to Azure
 
 The two Bicep templates provision the Container Apps environment, Key Vault,
-managed identities, a Service Bus queue, and the API and worker apps.
-Provision PostgreSQL separately and connect to its writable primary.
-Service Bus uses managed identity to carry refresh requests from the API to the
-worker. The worker acknowledges after PostgreSQL accepts the request.
+managed identities, and the API and worker apps. Provision PostgreSQL separately
+and connect to its writable primary. Production database connections use
+`sslmode=verify-full` with a trusted CA and a hostname matching its certificate.
+The worker drains PostgreSQL snapshot requests and the durable provider event
+inbox. An existing Service Bus namespace can be configured through
+`legacyServiceBusNamespace` to drain deliveries from older deployments.
 
 From the backend directory, deploy the foundation into an existing resource group
 using a unique lowercase prefix of at most 16 characters:
@@ -368,12 +453,21 @@ the managed-identity permissions have propagated:
 az deployment group create --resource-group RESOURCE_GROUP --template-file azure/workloads.bicep --parameters prefix=PREFIX image=IMAGE frontendOrigin=https://FRONTEND_HOST 'appSecrets=@app-secrets.json'
 ```
 
+The defaults run one API replica and one worker replica. Set
+`apiMaxReplicas` and `workerReplicas` independently. Budget PMS connections using
+`apiMaxReplicas × apiPmsPoolSize + workerReplicas × workerPmsPoolSize` per deployed
+process configuration. Reserve additional connections for sessions, chat,
+knowledge, migration and administration. Set `workerReconcileConcurrency` low
+initially and compare provider cooldowns and PostgreSQL checkout delays before
+increasing it. The limit applies to periodic dataset reconciliation within one
+process. Rate-limit cooldowns are shared within a process.
+
 Verify `/health` and authenticated cache status. Register the provider webhooks
 against the deployed HTTPS endpoints. Use test properties to create and cancel a
 reservation, verify polling with webhook delivery paused, restart the worker,
-and expire a snapshot to confirm it rebuilds. Monitor Service Bus dead-letter
-counts and remove failed messages after investigation. Keep webhook bodies and
-secret-bearing URLs out of diagnostics.
+and expire a test snapshot to confirm it rebuilds. Monitor reconciliation logs
+and event status counts. Check the Service Bus dead-letter queue if legacy
+draining is enabled. Keep webhook bodies and secret-bearing URLs out of diagnostics.
 
 ## Read and verify
 
@@ -406,8 +500,7 @@ capture timestamps. It excludes reservation samples and guest or transaction IDs
 The same property authorization applies to historical reads.
 The API and worker initialize the PMS schema at startup. When the runtime role
 cannot create tables, set `PMS_MIGRATION_DATABASE_URL` to a schema owner for the
-same database and schema. See [PMS architecture](PMS_ARCHITECTURE.md) for rollout
-and event retention settings.
+same database and schema. The event retention settings are in `.env.example`.
 - `POST /hotels/{hotel_id}/chat` uses property-scoped tools. Date ranges use an
   inclusive start and exclusive end in the property time zone. Exact lookups
   accept a user-supplied `Reservation ID ...` or `Guest ID ...`, mapped to an

@@ -7,8 +7,8 @@ from uuid import uuid4
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
-from api_dependencies import connect
-from postgres_store import PostgresStore
+from accounts.api_dependencies import connect
+from storage.postgres_store import PostgresStore
 
 
 @skipUnless(os.getenv("PMS_POSTGRES_TESTS") == "1", "Requires a PostgreSQL test database")

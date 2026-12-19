@@ -1,7 +1,7 @@
 """Hotel chat and its compatibility endpoint."""
-from pms_adapters import ADAPTERS, adapter_type, capabilities
+from pms.providers.pms_adapters import ADAPTERS, adapter_type, capabilities
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 import re
 from typing import Annotated, Literal
 from uuid import UUID
@@ -9,12 +9,12 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator, model_serializer
 
-from api_dependencies import require_user
-from chat_daily_metrics import booking_order_call, compound_metrics, metric_call
-from chat_history import conversation_conflict, load_conversation, recent_conversations, save_exchange
-from chat_portfolio import COUNT_TOOLS, model_portfolio_overview
-from pms_config import PMSError, properties
-from postgres_store import StorageError
+from accounts.api_dependencies import require_user
+from chat.chat_daily_metrics import booking_order_call, compound_metrics, metric_call
+from chat.chat_history import conversation_conflict, load_conversation, recent_conversations, save_exchange
+from chat.chat_portfolio import COUNT_TOOLS, model_portfolio_overview
+from pms.pms_config import PMSError, properties
+from storage.postgres_store import StorageError
 
 router = APIRouter()
 API_TRACE_HEADING = "\n\n## PMS API checks\n\n"
@@ -181,7 +181,7 @@ def accessible_hotel_ids(user):
 
 @router.get("/hotels/{hotel_id}/chat-history/{conversation_id}", response_model=ConversationDetail)
 def get_chat_history(hotel_id: str, conversation_id: UUID, user=Depends(require_user)):
-    from pms_config import authorized_property
+    from pms.pms_config import authorized_property
 
     authorized_property(hotel_id, user)
     return load_conversation(user["id"], hotel_id, conversation_id, accessible_hotel_ids(user))
@@ -208,7 +208,7 @@ def chat(hotel_id: str, request: ChatRequest, user=Depends(require_user)):
         result = answer_chat(hotel_id, request, user)
         return with_api_checks(result, result.pop("api_checks", []))
 
-    from pms_config import authorized_property
+    from pms.pms_config import authorized_property
 
     prop = authorized_property(hotel_id, user)
     if hotel_id in request.additional_hotels:
@@ -341,9 +341,9 @@ def answer_across_properties(selected, request, user, histories, user_turns):
 
 
 def private_customer_details(hotel_id, request, user, *, prop=None):
-    from pms_cache import cache
-    from pms_config import authorized_property
-    from pms_privacy import mask_question
+    from pms.snapshots.pms_cache import cache
+    from pms.pms_config import authorized_property
+    from pms.pms_privacy import mask_question
 
     question, references = mask_question(request.question)
     if len(references) != 1:
@@ -362,11 +362,13 @@ def private_customer_details(hotel_id, request, user, *, prop=None):
         return CustomerDetails(status="lookup_failed")
     if not contact or not any(contact.values()):
         return CustomerDetails(status="not_available")
+    from config.observability import audit_event
+    audit_event("guest_contact_read", user, property_id=hotel_id)
     return CustomerDetails(status="available", **contact)
 
 
 def answer_chat(hotel_id: str, request: ChatRequest, user, *, prop=None):
-    from pms_adapter_base import provider_fetch_results
+    from pms.providers.pms_adapter_base import provider_fetch_results
 
     fetched = {}
     token = provider_fetch_results.set(fetched)
@@ -402,12 +404,12 @@ def answer_chat(hotel_id: str, request: ChatRequest, user, *, prop=None):
 
 
 def resolve_chat(hotel_id: str, request: ChatRequest, user, *, prop=None):
-    from llm import grounded_answer
-    from pms_adapters import provider_requests
-    from pms_cache import cache
-    from pms_config import authorized_property
-    from pms_queries import PMSQueries, TOOLS, tool_definitions
-    from pms_privacy import mask_question, redact
+    from chat.llm import grounded_answer
+    from pms.providers.pms_adapters import provider_requests
+    from pms.snapshots.pms_cache import cache
+    from pms.pms_config import authorized_property
+    from pms.reporting.pms_queries import PMSQueries, TOOLS, tool_definitions
+    from pms.pms_privacy import mask_question, redact
 
     if prop is None:
         prop = authorized_property(hotel_id, user)
@@ -453,7 +455,7 @@ def resolve_chat(hotel_id: str, request: ChatRequest, user, *, prop=None):
     direct_call = metric_call(metric_request, prop.timezone, recover_context=True) if not booking_order else None
     planned = compound_metrics(metric_request, prop.timezone, recover_context=True) if not booking_order and direct_call is None else []
     if not booking_order and direct_call is None and not planned and not references:
-        from chat_knowledge import answer_from_knowledge, knowledge_intent
+        from chat.chat_knowledge import answer_from_knowledge, knowledge_intent
 
         corpus = knowledge_intent(question)
         if corpus == "knowledge" or (corpus == "bookings" and not request.history):
@@ -463,7 +465,7 @@ def resolve_chat(hotel_id: str, request: ChatRequest, user, *, prop=None):
 
     def run_tool(name, args):
         if name not in TOOLS:
-            from knowledge import BOOKING_TOOL_NAME, TOOL_NAME, search_knowledge
+            from knowledge_base.knowledge import BOOKING_TOOL_NAME, TOOL_NAME, search_knowledge
 
             if name == TOOL_NAME:
                 return search_knowledge(prop, args)
@@ -548,8 +550,8 @@ def resolve_chat(hotel_id: str, request: ChatRequest, user, *, prop=None):
     elif planned:
         result = verified_metrics(planned)
     else:
-        from knowledge import BOOKING_TOOL, TOOL
-        from orchestrator import run_chat
+        from knowledge_base.knowledge import BOOKING_TOOL, TOOL
+        from chat.orchestrator import run_chat
 
         result = run_chat(
             question, prop.id, request.snapshot_date,

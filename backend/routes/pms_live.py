@@ -7,11 +7,11 @@ from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 import psycopg
 from starlette.concurrency import run_in_threadpool
 
-from api_dependencies import require_user
-from pms_cache import cache
-from pms_config import PMSError, authorized_property
-from postgres_store import StorageError
-from security import allowed_browser_origins, dashboard_connection, rate_limits
+from accounts.api_dependencies import require_user
+from pms.snapshots.pms_cache import cache
+from pms.pms_config import PMSError, authorized_property
+from storage.postgres_store import StorageError
+from accounts.security import allowed_browser_origins, dashboard_connection, rate_limits
 
 router = APIRouter()
 CHECK_INTERVAL = 2

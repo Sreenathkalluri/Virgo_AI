@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from datetime import timezone
 from unittest.mock import patch
 import main
-import llm
+import chat.llm as llm
 from fastapi import HTTPException
 from pydantic import ValidationError
 
@@ -27,12 +27,12 @@ class ChatTests(unittest.TestCase):
                                    snapshot_date="2026-12-15", additional_hotels=["two"])
         result = {"totals": {"USD": "125.50"}, "data": {"complete": True, "fresh": True}}
         with (
-            patch("chat_daily_metrics.datetime", FixedDateTime),
-            patch("pms_config.authorized_property", side_effect=lambda hotel, _: hotels[hotel]),
-            patch("pms_cache.cache"),
-            patch("pms_queries.PMSQueries.execute", return_value=result) as execute,
-            patch("orchestrator.run_chat") as analysis,
-            patch("llm.grounded_answer", side_effect=[
+            patch("chat.chat_daily_metrics.datetime", FixedDateTime),
+            patch("pms.pms_config.authorized_property", side_effect=lambda hotel, _: hotels[hotel]),
+            patch("pms.snapshots.pms_cache.cache"),
+            patch("pms.reporting.pms_queries.PMSQueries.execute", return_value=result) as execute,
+            patch("chat.orchestrator.run_chat") as analysis,
+            patch("chat.llm.grounded_answer", side_effect=[
                 "Hotel A model reply.", "Hotel B model reply.", "Model-generated portfolio summary.",
             ]) as summary,
         ):
@@ -64,7 +64,7 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(raised.exception.detail, "Could not reach the LLM provider.")
 
     def test_portfolio_compound_counts_use_one_table_and_withhold_partial_totals(self):
-        from chat_portfolio import portfolio_overview
+        from chat.chat_portfolio import portfolio_overview
 
         def metric(tool, label, count, complete=True):
             return {"tool": tool, "label": label, "count": count, "complete": complete,
@@ -97,17 +97,17 @@ class ChatTests(unittest.TestCase):
             conversation_id="f9bf0c7d-6f46-4f3f-8cdf-9640aa01ffe5", conversation_version=2,
         )
         with (
-            patch("pms_config.properties", return_value=registry),
+            patch("pms.pms_config.properties", return_value=registry),
             patch("routes.chat.properties", return_value=registry),
             patch("routes.chat.load_conversation") as load,
             patch("routes.chat.save_exchange", return_value={}) as save,
-            patch("pms_cache.cache"),
-            patch("pms_queries.PMSQueries.execute", side_effect=[
+            patch("pms.snapshots.pms_cache.cache"),
+            patch("pms.reporting.pms_queries.PMSQueries.execute", side_effect=[
                 {"count": 3, "data": {"available": True, "complete": True, "fresh": True}},
                 {"count": 5, "data": {"available": True, "complete": True, "fresh": True}},
             ]) as execute,
-            patch("orchestrator.run_chat") as model,
-            patch("llm.grounded_answer", return_value="**3** arrivals and **5** departures. Source: Cloudbeds PMS."),
+            patch("chat.orchestrator.run_chat") as model,
+            patch("chat.llm.grounded_answer", return_value="**3** arrivals and **5** departures. Source: Cloudbeds PMS."),
         ):
             reply = main.chat(mews.id, request, user)
             self.assertEqual(reply["routed_hotels"], [cloudbeds.id])
@@ -128,14 +128,14 @@ class ChatTests(unittest.TestCase):
             snapshot_date="2026-12-08",
         )
         with (
-            patch("pms_config.authorized_property", return_value=prop),
-            patch("pms_cache.cache"),
-            patch("pms_queries.PMSQueries.execute", return_value={
+            patch("pms.pms_config.authorized_property", return_value=prop),
+            patch("pms.snapshots.pms_cache.cache"),
+            patch("pms.reporting.pms_queries.PMSQueries.execute", return_value={
                 "booked_occupancy_percent": 25, "booked_room_nights": 10, "unbooked_room_nights": 30,
                 "data": {"available": True, "fresh": True, "complete": True},
             }) as execute,
-            patch("orchestrator.run_chat") as model,
-            patch("llm.grounded_answer", return_value="Booked occupancy **25%**. Booked rooms **10**. Unbooked **30**.") as compose,
+            patch("chat.orchestrator.run_chat") as model,
+            patch("chat.llm.grounded_answer", return_value="Booked occupancy **25%**. Booked rooms **10**. Unbooked **30**.") as compose,
         ):
             response = main.chat("one", request, {})
         execute.assert_called_once_with("get_occupancy", {"start": "2026-12-16", "end": "2026-12-17"})
@@ -150,11 +150,11 @@ class ChatTests(unittest.TestCase):
         request = main.ChatRequest(question="How many departures?", snapshot_date="2026-12-08",
                                    history=[{"role": "user", "text": "Show arrivals on Nov 10, 2026."}])
         with (
-            patch("pms_config.authorized_property", return_value=prop),
-            patch("pms_cache.cache"),
-            patch("orchestrator.run_chat") as analysis,
-            patch("llm.grounded_answer", return_value="**4 reservations**."),
-            patch("pms_queries.PMSQueries.execute", return_value={
+            patch("pms.pms_config.authorized_property", return_value=prop),
+            patch("pms.snapshots.pms_cache.cache"),
+            patch("chat.orchestrator.run_chat") as analysis,
+            patch("chat.llm.grounded_answer", return_value="**4 reservations**."),
+            patch("pms.reporting.pms_queries.PMSQueries.execute", return_value={
                 "count": 4, "data": {"available": True, "fresh": True, "complete": True},
             }) as execute,
         ):
@@ -171,9 +171,9 @@ class ChatTests(unittest.TestCase):
         request = main.ChatRequest(question="how many room types are there in both the hotels ?",
                                    snapshot_date="2026-12-08", additional_hotels=["two"])
         with (
-            patch("pms_config.authorized_property", side_effect=lambda hotel, user: properties[hotel]),
-            patch("pms_cache.cache") as cache,
-            patch("llm.grounded_answer", return_value="Model-generated room types summary.") as model,
+            patch("pms.pms_config.authorized_property", side_effect=lambda hotel, user: properties[hotel]),
+            patch("pms.snapshots.pms_cache.cache") as cache,
+            patch("chat.llm.grounded_answer", return_value="Model-generated room types summary.") as model,
         ):
             cache.return_value.room_type_count.side_effect = lambda prop: {"one": 2, "two": 3}[prop.id]
             response = main.chat("one", request, {})
@@ -184,9 +184,9 @@ class ChatTests(unittest.TestCase):
 
     def test_mews_financial_processing_separates_signed_entries_from_net_daily_amounts(self):
         from datetime import date
-        from pms_queries import PMSQueries
-        from pms_query_tools import DateRange
-        from chat_financial_answer import financial_answer
+        from pms.reporting.pms_queries import PMSQueries
+        from pms.reporting.pms_query_tools import DateRange
+        from chat.chat_financial_answer import financial_answer
 
         prop = SimpleNamespace(provider="mews", timezone=timezone.utc, room_ids=frozenset())
         queries = PMSQueries(None, prop, dashboard=True)
@@ -227,7 +227,7 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(complete["by_date"]["2025-11-30"], {"GBP": "0.00"})
 
     def test_financial_answer_explains_negative_days_before_the_breakdown(self):
-        from chat_financial_answer import financial_answer
+        from chat.chat_financial_answer import financial_answer
 
         result = {
             "totals": {"GBP": "-2048633.45", "EUR": "100"},
@@ -251,10 +251,10 @@ class ChatTests(unittest.TestCase):
             "Revenue", "2026-10-01", "2026-11-01", result, include_daily=False,
         ))
 
-    @patch("orchestrator.run_chat")
-    @patch("pms_queries.PMSQueries.execute")
-    @patch("pms_cache.cache")
-    @patch("pms_config.authorized_property", return_value=SimpleNamespace(provider="mews", timezone=timezone.utc))
+    @patch("chat.orchestrator.run_chat")
+    @patch("pms.reporting.pms_queries.PMSQueries.execute")
+    @patch("pms.snapshots.pms_cache.cache")
+    @patch("pms.pms_config.authorized_property", return_value=SimpleNamespace(provider="mews", timezone=timezone.utc))
     def test_mews_income_and_profit_shows_revenue_and_missing_expenses(self, authorize, cache, execute, model):
         request = main.ChatRequest(
             question="what about the income and loss/profit in march month",
@@ -265,7 +265,7 @@ class ChatTests(unittest.TestCase):
              "data": {"fresh": True, "complete": True}},
             {"error": "dates_outside_cached_provider_coverage"},
         ]
-        with patch("llm.grounded_answer", return_value="Revenue from consumed order items was USD 1,200.50. Data does not include expenses.") as compose:
+        with patch("chat.llm.grounded_answer", return_value="Revenue from consumed order items was USD 1,200.50. Data does not include expenses.") as compose:
             response = main.chat("hotel-001", request, {})
         self.assertEqual(compose.call_args.args[1]["results"]["tool_results"][0]["result"]["totals"], {"USD": "1200.50"})
         self.assertIn("USD 1,200.50", response["answer"])
@@ -273,7 +273,7 @@ class ChatTests(unittest.TestCase):
         self.assertIn("does not include expenses", response["answer"])
         self.assertEqual(response["tool_calls"][0]["endpoints"], ["POST /api/connector/v1/orderItems/getAll"])
         execute.assert_called_once_with("calculate_revenue", {"start": "2026-03-01", "end": "2026-04-01"})
-        with patch("llm.grounded_answer", return_value="The cache does not cover the full requested period. Profit or loss is unavailable.") as compose:
+        with patch("chat.llm.grounded_answer", return_value="The cache does not cover the full requested period. Profit or loss is unavailable.") as compose:
             unavailable = main.chat("hotel-001", request, {})
         self.assertEqual(compose.call_args.args[1]["results"]["tool_results"][0]["result"]["error"],
                          "dates_outside_cached_provider_coverage")
@@ -281,10 +281,10 @@ class ChatTests(unittest.TestCase):
         self.assertIn("Profit or loss is unavailable", unavailable["answer"])
         model.assert_not_called()
 
-    @patch("orchestrator.run_chat")
-    @patch("pms_queries.PMSQueries.execute")
-    @patch("pms_cache.cache")
-    @patch("pms_config.authorized_property")
+    @patch("chat.orchestrator.run_chat")
+    @patch("pms.reporting.pms_queries.PMSQueries.execute")
+    @patch("pms.snapshots.pms_cache.cache")
+    @patch("pms.pms_config.authorized_property")
     def test_monthly_reservations_uses_snapshot_year_and_reports_coverage(self, authorize, cache, execute, model):
         authorize.return_value = SimpleNamespace(provider="cloudbeds", timezone=timezone.utc)
         execute.side_effect = [
@@ -295,17 +295,17 @@ class ChatTests(unittest.TestCase):
         for question in ("how many reservations in March Month ?", "how many reservations are done in march month?"):
             with self.subTest(question=question):
                 request = main.ChatRequest(question=question, snapshot_date="2026-11-24")
-                with patch("llm.grounded_answer", return_value="March 2026: **12** reservations.") as compose:
+                with patch("chat.llm.grounded_answer", return_value="March 2026: **12** reservations.") as compose:
                     answer = main.chat("hotel-001", request, {})["answer"]
                 self.assertEqual(compose.call_args.args[1]["results"]["tool_results"][0]["result"]["count"], 12)
                 self.assertIn("March 2026: **12**", answer)
                 execute.assert_called_with("get_reservations", {"start": "2026-03-01", "end": "2026-04-01"})
-        with patch("llm.grounded_answer", return_value="The cache does not cover the full requested period."):
+        with patch("chat.llm.grounded_answer", return_value="The cache does not cover the full requested period."):
             self.assertIn("does not cover the full requested period", main.chat("hotel-001", request, {})["answer"])
         model.assert_not_called()
 
     def test_metric_questions_resolve_intent_and_reporting_period(self):
-        from chat_daily_metrics import metric_call
+        from chat.chat_daily_metrics import metric_call
 
         cases = (
             ("Could you tell me the reservation count for March 2025?", "get_reservations", "2025-03-01", "2025-04-01"),
@@ -320,14 +320,14 @@ class ChatTests(unittest.TestCase):
                 actual = metric_call(request, timezone.utc)
                 self.assertEqual((actual[0], actual[3]), (tool, {"start": start, "end": end}))
 
-    @patch("orchestrator.run_chat", return_value={"answer": "Which metric and period should I use?"})
-    @patch("pms_config.authorized_property", return_value=SimpleNamespace(id="hotel-001", timezone=timezone.utc))
+    @patch("chat.orchestrator.run_chat", return_value={"answer": "Which metric and period should I use?"})
+    @patch("pms.pms_config.authorized_property", return_value=SimpleNamespace(id="hotel-001", timezone=timezone.utc))
     def test_unresolved_metric_question_requests_clarification(self, authorize, run):
         request = main.ChatRequest(question="compare reservations from that busy stretch", snapshot_date="2026-11-24")
         self.assertIn("Which metric and period", main.chat("hotel-001", request, {})["answer"])
 
-    @patch("orchestrator.run_chat")
-    @patch("pms_config.authorized_property")
+    @patch("chat.orchestrator.run_chat")
+    @patch("pms.pms_config.authorized_property")
     def test_reservation_source_uses_selected_provider(self, authorize, model):
         request = main.ChatRequest(
             question="may i know from which data the reservations data was available?",
@@ -339,7 +339,7 @@ class ChatTests(unittest.TestCase):
         ):
             with self.subTest(provider=provider):
                 authorize.return_value = SimpleNamespace(provider=provider)
-                with patch("llm.grounded_answer", return_value=f"Source: {endpoint}.") as compose:
+                with patch("chat.llm.grounded_answer", return_value=f"Source: {endpoint}.") as compose:
                     self.assertIn(endpoint, main.chat("hotel-001", request, {})["answer"])
                 self.assertEqual(compose.call_args.args[1]["results"]["endpoint"], endpoint)
         model.assert_not_called()
@@ -348,9 +348,9 @@ class ChatTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             main.ChatRequest(question=" ",snapshot_date="2026-10-21")
 
-    @patch("orchestrator.run_chat")
-    @patch("pms_cache.cache")
-    @patch("pms_config.authorized_property")
+    @patch("chat.orchestrator.run_chat")
+    @patch("pms.snapshots.pms_cache.cache")
+    @patch("pms.pms_config.authorized_property")
     def test_chat_uses_a_validated_property_and_live_tools(self, authorize, cache, run):
         from types import SimpleNamespace
         from datetime import timezone
@@ -380,7 +380,7 @@ class ChatTests(unittest.TestCase):
             llm.complete([])
 
     @patch.dict("os.environ",{"LLM_API_KEY":"test"})
-    @patch("llm.urlopen")
+    @patch("chat.llm.urlopen")
     def test_provider_response(self,urlopen):
         urlopen.return_value.__enter__.return_value=io.BytesIO(
             b'{"choices":[{"message":{"role":"assistant","content":"Answer"},"finish_reason":"stop"}]}')

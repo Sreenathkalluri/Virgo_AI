@@ -13,8 +13,8 @@ class ResponseTests(unittest.TestCase):
         def authorize(property_id, user):
             return SimpleNamespace(id=property_id, timezone=timezone.utc, provider="mews")
 
-        for mock in (patch("pms_config.authorized_property", side_effect=authorize),
-                     patch("pms_cache.cache")):
+        for mock in (patch("pms.pms_config.authorized_property", side_effect=authorize),
+                     patch("pms.snapshots.pms_cache.cache")):
             mock.start()
             self.addCleanup(mock.stop)
 
@@ -30,8 +30,8 @@ class ResponseTests(unittest.TestCase):
             return {"answer": "Customer lookup completed."}
 
         with (
-            patch("pms_cache.cache") as cache,
-            patch("orchestrator.run_chat", side_effect=run_model),
+            patch("pms.snapshots.pms_cache.cache") as cache,
+            patch("chat.orchestrator.run_chat", side_effect=run_model),
             patch("routes.chat.save_exchange", return_value={
                 "conversation_id": "a9de60fd-5ee3-4720-a098-5304cc28ecfd",
                 "conversation_version": 1, "saved_messages": [],
@@ -53,9 +53,9 @@ class ResponseTests(unittest.TestCase):
         main.app.dependency_overrides[main.require_user] = lambda: {"id": 1, "email": "operator@example.com"}
         self.addCleanup(main.app.dependency_overrides.pop, main.require_user, None)
         with (
-            patch("pms_config.authorized_property", side_effect=HTTPException(404, "PMS property not found.")),
-            patch("pms_cache.cache") as cache,
-            patch("orchestrator.run_chat") as model,
+            patch("pms.pms_config.authorized_property", side_effect=HTTPException(404, "PMS property not found.")),
+            patch("pms.snapshots.pms_cache.cache") as cache,
+            patch("chat.orchestrator.run_chat") as model,
         ):
             response = TestClient(main.app).post("/hotels/hotel-001/chat", json={
                 "question": "Show details for Guest ID private-reference", "snapshot_date": "2026-12-15",
@@ -66,9 +66,9 @@ class ResponseTests(unittest.TestCase):
         model.assert_not_called()
 
     def test_customer_contact_uses_strict_provider_scope_and_a_field_allowlist(self):
-        from pms_adapter_cloudbeds import CloudbedsAdapter
-        from pms_adapter_mews import MewsAdapter
-        from pms_config import PMSError
+        from pms.providers.pms_adapter_cloudbeds import CloudbedsAdapter
+        from pms.providers.pms_adapter_mews import MewsAdapter
+        from pms.pms_config import PMSError
 
         with patch.dict("os.environ", {"TEST_PMS_TOKEN": "test", "MEWS_CLIENT_TOKEN": "test"}):
             prop = SimpleNamespace(source_id="p-one", token_env="TEST_PMS_TOKEN", secret=lambda _: "test")
@@ -93,8 +93,8 @@ class ResponseTests(unittest.TestCase):
                 with self.assertRaisesRegex(PMSError, "provider_property_mismatch"):
                     adapter.fetch_customer_contact("guest-1")
 
-    @patch("orchestrator.complete_message", side_effect=HTTPException(502, "LLM model or endpoint was not found."))
-    @patch("pms_queries.PMSQueries.execute")
+    @patch("chat.orchestrator.complete_message", side_effect=HTTPException(502, "LLM model or endpoint was not found."))
+    @patch("pms.reporting.pms_queries.PMSQueries.execute")
     def test_chat_returns_provider_error_when_analysis_fails_before_any_pms_tool(self, execute, complete):
         main.app.dependency_overrides[main.require_user] = lambda: {"id": 1, "email": "test@example.com"}
         self.addCleanup(main.app.dependency_overrides.pop, main.require_user, None)
@@ -105,7 +105,7 @@ class ResponseTests(unittest.TestCase):
         self.assertEqual(response.json(), {"detail": "LLM model or endpoint was not found."})
         execute.assert_not_called()
 
-    @patch("orchestrator.run_chat")
+    @patch("chat.orchestrator.run_chat")
     def test_public_chat_hides_internal_trace_and_sources(self, run):
         run.return_value = {
             "answer":"22 rooms are available.",
@@ -124,7 +124,7 @@ class ResponseTests(unittest.TestCase):
         finally:
             main.app.dependency_overrides.pop(main.require_user,None)
 
-    @patch("orchestrator.run_chat")
+    @patch("chat.orchestrator.run_chat")
     def test_legacy_alias_uses_same_public_format(self, run):
         run.return_value={"answer":"Context answer","tools_used":[
             {"name":"search_snapshot_context","arguments":{},"result":{"chunks":[]}}]}
@@ -136,12 +136,12 @@ class ResponseTests(unittest.TestCase):
         finally:
             main.app.dependency_overrides.pop(main.require_user,None)
 
-    @patch("orchestrator.run_chat")
-    @patch("pms_queries.PMSQueries.execute")
+    @patch("chat.orchestrator.run_chat")
+    @patch("pms.reporting.pms_queries.PMSQueries.execute")
     def test_chat_displays_executed_tools_and_safe_pms_endpoints(self, execute, run):
         import httpx
-        from pms_adapters import MewsAdapter
-        from pms_config import PMSError
+        from pms.providers.pms_adapters import MewsAdapter
+        from pms.pms_config import PMSError
 
         def query(name, arguments):
             if name == "get_occupancy":
@@ -183,8 +183,8 @@ class ResponseTests(unittest.TestCase):
         self.assertIn("~~`POST /api/connector/v1/resources/getAll`~~ — Failed to fetch", answer)
         self.assertIn("`POST /api/connector/v1/reservations/getAll/2023-06-06` — Saved data", answer)
 
-    @patch("orchestrator.run_chat")
-    @patch("pms_queries.PMSQueries.execute")
+    @patch("chat.orchestrator.run_chat")
+    @patch("pms.reporting.pms_queries.PMSQueries.execute")
     def test_daily_arrivals_return_model_answer_and_verified_tool_count(self, execute, run):
         execute.return_value = {"count": 59, "data": {
             "fresh": True, "complete": True, "reconciled_at": "2026-11-23T08:00:00+00:00",
@@ -206,7 +206,7 @@ class ResponseTests(unittest.TestCase):
         self.assertEqual(response.json()["tool_calls"][0]["movement"]["count"], 59)
         self.assertEqual(response.json()["tool_calls"][0]["movement"]["start"], "2026-11-23")
 
-    @patch('orchestrator.run_chat')
+    @patch('chat.orchestrator.run_chat')
     def test_scope_refusal_does_not_display_searched_endpoints(self,run):
         run.return_value={'answer':"I can only answer questions about the selected hotel's stored data.",
             'scope_refusal':True,'tools_used':[{'name':'get_rooms','result':{'record_count':20}}]}

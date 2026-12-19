@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock
 
-from pms_config import PMSError
+from pms.pms_config import PMSError
 from register_cloudbeds_webhooks import check_subscriptions, register
 
 

@@ -4,9 +4,9 @@ from unittest.mock import patch
 from uuid import uuid4
 from fastapi import HTTPException
 
-from embeddings import DIMENSIONS, EmbeddingResult
+from knowledge_base.embeddings import DIMENSIONS, EmbeddingResult
 from index_knowledge import booking_profiles
-from knowledge import TOP_K, property_prefix, publish_knowledge, query_vector, search_knowledge
+from knowledge_base.knowledge import TOP_K, property_prefix, publish_knowledge, query_vector, search_knowledge
 
 
 class KnowledgeTests(TestCase):
@@ -14,8 +14,8 @@ class KnowledgeTests(TestCase):
         self.prop = SimpleNamespace(id="hotel-a", provider="mews", source_id="source-a")
         self.other = SimpleNamespace(id="hotel-b", provider="mews", source_id="source-b")
 
-    @patch("knowledge.query_vector", side_effect=HTTPException(502))
-    @patch("knowledge.knowledge_connection")
+    @patch("knowledge_base.knowledge.query_vector", side_effect=HTTPException(502))
+    @patch("knowledge_base.knowledge.knowledge_connection")
     def test_embedding_failure_uses_property_scoped_indexed_text(self, connect, vector):
         connection = connect.return_value.__enter__.return_value
         connection.execute.return_value.fetchone.return_value = {"exists": 1}
@@ -28,8 +28,8 @@ class KnowledgeTests(TestCase):
         _, params = connection.execute.call_args.args
         self.assertEqual(params[1:], (property_prefix(self.prop), TOP_K))
 
-    @patch("knowledge.OpenAIEmbeddings")
-    @patch("knowledge.knowledge_connection")
+    @patch("knowledge_base.knowledge.OpenAIEmbeddings")
+    @patch("knowledge_base.knowledge.knowledge_connection")
     def test_search_uses_only_authorized_property_and_limits_results(self, connect, model):
         connection = connect.return_value.__enter__.return_value
         connection.execute.return_value.fetchone.return_value = {"exists": 1}
@@ -48,8 +48,8 @@ class KnowledgeTests(TestCase):
         self.assertEqual(search_knowledge(self.prop, {"query": "check-in", "property_id": "hotel-b"}),
                          {"error": "invalid_knowledge_query"})
 
-    @patch("knowledge.knowledge_connection")
-    @patch("knowledge.OpenAIEmbeddings")
+    @patch("knowledge_base.knowledge.knowledge_connection")
+    @patch("knowledge_base.knowledge.OpenAIEmbeddings")
     def test_failed_embeddings_leave_published_corpus_untouched(self, model, connect):
         model.return_value.encode.side_effect = RuntimeError
         with self.assertRaises(RuntimeError):
@@ -59,7 +59,7 @@ class KnowledgeTests(TestCase):
     def test_booking_profiles_omit_identifiers_and_use_a_separate_index(self):
         row = {"start": "2026-11-01", "end": "2026-11-03", "status": "confirmed",
                "party_size": 2, "id": "booking-secret", "guest_id": "guest-secret"}
-        with patch("pms_cache.cache") as cache:
+        with patch("pms.snapshots.pms_cache.cache") as cache:
             cache.return_value.scan.return_value = ({}, [[row, row]])
             profiles = list(booking_profiles(self.prop))
             cache.return_value.scan.assert_called_once_with(self.prop, "reservations")
@@ -67,7 +67,7 @@ class KnowledgeTests(TestCase):
         self.assertIn("2 nights", profiles[0][1])
         self.assertNotIn("secret", profiles[0][1])
 
-    @patch("knowledge.OpenAIEmbeddings")
+    @patch("knowledge_base.knowledge.OpenAIEmbeddings")
     def test_fast_query_reuses_only_the_same_property_scoped_embedding(self, model):
         model.return_value.encode.return_value = EmbeddingResult([1] * DIMENSIONS)
         question = "Synthetic policy " + uuid4().hex

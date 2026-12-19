@@ -1,10 +1,10 @@
 """Connection checks for configured PMS integrations."""
 from fastapi import APIRouter, Depends, HTTPException
 
-from api_dependencies import require_user
-from pms_adapters import ADAPTERS, capabilities
-from pms_cache import cache
-from pms_config import authorized_property, properties
+from accounts.api_dependencies import require_user
+from pms.providers.pms_adapters import ADAPTERS, capabilities
+from pms.snapshots.pms_cache import cache
+from pms.pms_config import authorized_property, properties
 
 router = APIRouter()
 

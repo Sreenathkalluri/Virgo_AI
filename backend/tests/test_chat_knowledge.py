@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from fastapi import HTTPException
 
-from chat_knowledge import answer_from_knowledge, knowledge_intent
+from chat.chat_knowledge import answer_from_knowledge, knowledge_intent
 from main import chat
 from routes.chat import ChatRequest
 
@@ -18,11 +18,11 @@ class ChatKnowledgeTests(TestCase):
         results = {"data": {"available": True, "matches": 1},
                    "excerpts": [{"document": "check-in.md", "text": "Check-in begins at 3 PM."}]}
         with (
-            patch("pms_config.authorized_property", return_value=prop),
-            patch("chat_knowledge.search_knowledge", return_value=results) as search,
-            patch("llm.complete_message",
+            patch("pms.pms_config.authorized_property", return_value=prop),
+            patch("chat.chat_knowledge.search_knowledge", return_value=results) as search,
+            patch("chat.llm.complete_message",
                   return_value=({"content": "Check-in starts at 3 PM."}, "model")) as complete,
-            patch("orchestrator.run_chat") as workflow,
+            patch("chat.orchestrator.run_chat") as workflow,
         ):
             result = chat(prop.id, request, {"email": "operator@example.com"})
         self.assertIn("3 PM", result["answer"])
@@ -36,8 +36,8 @@ class ChatKnowledgeTests(TestCase):
         results = {"data": {"available": True, "matches": 1},
                    "excerpts": [{"document": "policy.md", "text": "Check-in begins at 3 PM."}]}
         with (
-            patch("chat_knowledge.search_knowledge", return_value=results),
-            patch("llm.complete_message", side_effect=HTTPException(504)),
+            patch("chat.chat_knowledge.search_knowledge", return_value=results),
+            patch("chat.llm.complete_message", side_effect=HTTPException(504)),
         ):
             with self.assertRaises(HTTPException) as raised:
                 answer_from_knowledge(object(), "Check-in policy?", "knowledge")

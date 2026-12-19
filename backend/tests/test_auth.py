@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from psycopg.errors import UniqueViolation
-import auth
+import accounts.auth as auth
 import main
 
 PASSWORD = "test-only-long-password-123"
@@ -133,7 +133,7 @@ class AuthTests(unittest.TestCase):
             {"display_name": "Alex Morgan", "default_property_id": "hotel-1",
              "account_role": "Manager", "account_plan": None},
         ]
-        with patch("pms_config.authorized_property") as authorize:
+        with patch("pms.pms_config.authorized_property") as authorize:
             response = self.client.post("/auth/profile", json={
                 "display_name": " Alex Morgan ", "default_property_id": "hotel-1",
                 "account_role": "Owner",
@@ -157,24 +157,23 @@ class AuthTests(unittest.TestCase):
 
 
 
-    def test_unapproved_signup_creates_no_account_or_session(self):
-        self.execute.return_value.fetchone.return_value = None
+    def test_signup_does_not_require_email_approval_or_verification(self):
+        self.execute.return_value.fetchone.return_value = {"id": 1, "email": EMAIL}
         result = self.client.post("/auth/signup", json=self.body)
-        self.assertEqual(result.status_code, 403)
+        self.assertEqual(result.status_code, 201)
         query, params = self.execute.call_args.args
-        self.assertIn("WHERE EXISTS", query)
-        self.assertIn("is_approved = TRUE", query)
-        self.assertEqual(params[2], EMAIL)
+        self.assertIn("INSERT INTO app_users", query)
+        self.assertNotIn("approved_emails", query)
+        self.assertEqual(params[0], EMAIL)
         self.assertNotIn("set-cookie", result.headers)
 
-    def test_login_requires_approved_email_in_query(self):
+    def test_login_does_not_require_email_approval(self):
         self.execute.return_value.fetchone.return_value = None
         self.assertEqual(self.client.post("/auth/login", json=self.body).status_code, 401)
         query = self.execute.call_args.args[0]
-        self.assertIn("JOIN approved_emails", query)
-        self.assertIn("a.is_approved = TRUE", query)
+        self.assertNotIn("approved_emails", query)
 
-    def test_approval_rechecked_before_creating_session(self):
+    def test_active_account_is_rechecked_before_creating_session(self):
         self.execute.return_value.fetchone.side_effect = [
             {"id": 1, "email": EMAIL, "password_hash": self.password_hash, "is_active": True},
             None,
@@ -182,9 +181,9 @@ class AuthTests(unittest.TestCase):
         result = self.client.post("/auth/login", json=self.body)
         self.assertEqual(result.status_code, 401)
         self.assertNotIn("set-cookie", result.headers)
-        self.assertIn("JOIN approved_emails", self.execute.call_args.args[0])
+        self.assertIn("u.is_active = TRUE", self.execute.call_args.args[0])
 
-    def test_existing_session_blocked_after_approval_removed(self):
+    def test_existing_session_requires_a_valid_active_user(self):
         self.client.cookies.set(auth.COOKIE_NAME, "existing-session")
         self.execute.return_value.fetchone.side_effect = [
             {"id": 1, "email": EMAIL},
@@ -193,12 +192,11 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(self.client.get("/auth/me").status_code, 200)
         self.assertEqual(self.client.get("/auth/me").status_code, 401)
         for call in self.execute.call_args_list:
-            self.assertIn("JOIN approved_emails", call.args[0])
-            self.assertIn("a.is_approved = TRUE", call.args[0])
+            self.assertNotIn("approved_emails", call.args[0])
 
 
 class ProtectedRouteTests(unittest.TestCase):
-    @patch("orchestrator.complete_message")
+    @patch("chat.orchestrator.complete_message")
     def test_every_hotel_route_rejects_unauthenticated_requests(self,complete):
         client=TestClient(main.app)
         for path,body in [

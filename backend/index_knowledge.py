@@ -3,9 +3,9 @@ import argparse
 from datetime import date
 from pathlib import Path
 
-from knowledge import publish_knowledge
-from pms_config import properties
-from runtime_config import load_environment
+from knowledge_base.knowledge import publish_knowledge
+from pms.pms_config import properties
+from config.runtime_config import load_environment
 
 
 def documents_from(directory):
@@ -25,7 +25,7 @@ def documents_from(directory):
 
 
 def booking_profiles(prop):
-    from pms_cache import cache
+    from pms.snapshots.pms_cache import cache
 
     _, pages = cache().scan(prop, "reservations")
     profiles = []

@@ -10,6 +10,10 @@ let id = 0;
 let fixture;
 const pending = new Map();
 const day = '2026-12-10';
+const nextDay = '2026-12-11';
+let rolledOver = false;
+let syncPending = false;
+let requestedDay;
 const ready = { available: true, complete: true, fresh: true };
 const cases = [
   { provider: 'cloudbeds', label: 'Cloudbeds', name: 'Harbor Hotel', lookup: true, daily: true, availability: false },
@@ -43,15 +47,21 @@ socket.onmessage = ({ data }) => {
     if (path === '/api/auth/session') body = { user: { email } };
     if (path === '/api/auth/profile') body = { email, display_name: 'Tester' };
     if (path === '/api/hotels') body = [{ id: provider, name: label, property_name: name, provider, integration, latest_date: day }];
-    if (path === '/api/hotels/dashboard') body = {
-      date: day, reportingToday: day, integration, liveUpdates: false,
-      kpis: { occupancyToday: 0, roomsOccupied: 0, roomsAvailable: 8 },
-      arrivalsToday: 1, departuresToday: 2,
-      financial: { revenue: { status: ready, totals: { USD: '100' } } },
-      dataStatus: { occupancy: ready, arrivals: ready, departures: ready },
-      ...(daily ? { cloudbedsDashboard: { status: ready, metrics: { arrivals: 1 } } } : {}),
-      ...(availability ? { availabilitySync: 'ready' } : {}),
-    };
+    if (path === '/api/hotels/dashboard') {
+      requestedDay = JSON.parse(request.postData || '{}').snapshot_date || day;
+      body = {
+        date: requestedDay, reportingToday: rolledOver ? nextDay : day, integration, liveUpdates: false,
+        syncingDatasets: syncPending ? ['reservations', 'guests'] : [],
+        kpis: { occupancyToday: 0, roomsOccupied: 0, roomsAvailable: 8 },
+        arrivalsToday: 1, departuresToday: 2,
+        ...(provider === 'mews' ? { bookingActivity: { count: 5, createdCount: 2, modifiedCount: 3, status: ready } } : {}),
+        financial: { revenue: { status: ready, totals: { USD: '100' } } },
+        ...(provider === 'mews' ? { billActivity: { count: 4, byStatus: { Open: 1, Closed: 3 }, status: ready } } : {}),
+        dataStatus: { occupancy: ready, arrivals: ready, departures: ready },
+        ...(daily ? { cloudbedsDashboard: { status: ready, metrics: { arrivals: 1 } } } : {}),
+        ...(availability ? { availabilitySync: 'ready' } : {}),
+      };
+    }
     if (path.endsWith('/occupancy-pacing')) body = { points: [], fresh: true };
     void send('Fetch.fulfillRequest', { requestId, responseCode: 200,
       responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
@@ -73,6 +83,8 @@ async function waitFor(expression) {
 try {
   await send('Fetch.enable', { patterns: [{ urlPattern: origin + '/api/*' }] });
   for (fixture of cases) {
+    rolledOver = false;
+    syncPending = fixture.provider === 'mews';
     await send('Page.navigate', { url: origin + '/?case=' + fixture.provider });
     await waitFor('Boolean([...document.querySelectorAll(".nav-item")].find(e => e.textContent.trim() === "Dashboard"))');
     await evaluate('[...document.querySelectorAll(".nav-item")].find(e => e.textContent.trim() === "Dashboard").click()');
@@ -81,6 +93,20 @@ try {
     assert.equal(await evaluate('Boolean(document.querySelector(".cloudbeds-daily-report"))'), fixture.daily);
     assert.equal(await evaluate('document.body.innerText.includes("Sync availability")'), fixture.availability);
     assert.equal(await evaluate('document.querySelector(".dashboard-report").textContent.includes("Booked occupancy")'), true);
+    if (fixture.provider === 'mews') {
+      await waitFor('document.querySelector(".briefing-finance")?.textContent.includes("Bills created")');
+      assert.equal(await evaluate('document.body.innerText.includes("Modified bookings")'), true);
+      await waitFor('document.querySelector(".pms-sync-notice")?.textContent.includes("saving it to PostgreSQL")');
+      assert.equal(await evaluate('Boolean(document.querySelector(".dashboard-report"))'), true);
+      syncPending = false;
+      await waitFor('!document.querySelector(".pms-sync-notice")');
+      rolledOver = true;
+      await evaluate('document.dispatchEvent(new Event("visibilitychange"))');
+      for (let attempt = 0; attempt < 80 && requestedDay !== nextDay; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      assert.equal(requestedDay, nextDay);
+    }
     console.log(fixture.label + ': dashboard rendered with declared features.');
   }
 } finally {

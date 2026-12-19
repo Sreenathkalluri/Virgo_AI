@@ -1,13 +1,28 @@
 param prefix string
 param location string = resourceGroup().location
+@description('Resource ID of a Log Analytics workspace for centralized API and worker logs.')
+param logAnalyticsWorkspaceId string = ''
 
 resource environment 'Microsoft.App/managedEnvironments@2024-03-01' = {
   name: '${prefix}-env'
   location: location
   properties: {
     appLogsConfiguration: {
-      destination: 'none'
+      destination: empty(logAnalyticsWorkspaceId) ? 'none' : 'azure-monitor'
     }
+  }
+}
+
+resource environmentLogs 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = if (!empty(logAnalyticsWorkspaceId)) {
+  name: 'virgo-console-and-system'
+  scope: environment
+  properties: {
+    workspaceId: logAnalyticsWorkspaceId
+    logAnalyticsDestinationType: 'Dedicated'
+    logs: [for category in ['ContainerAppConsoleLogs', 'ContainerAppSystemLogs']: {
+      category: category
+      enabled: true
+    }]
   }
 }
 

@@ -1,18 +1,18 @@
 """Verify that model synthesis uses exact data from warm PostgreSQL snapshots."""
 
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from postgres_fixture import PostgresTestCase
 from fastapi.testclient import TestClient
-from postgres_store import StorageError
+from storage.postgres_store import StorageError
 
 from main import app, require_user
-from pms_cache import PMSCache, encode
-from pms_config import Property
-from pms_queries import PMSQueries
+from pms.snapshots.pms_cache import PMSCache, encode
+from pms.pms_config import Property
+from pms.reporting.pms_queries import PMSQueries
 
 
 class ChatFastPathTests(PostgresTestCase):
@@ -23,7 +23,7 @@ class ChatFastPathTests(PostgresTestCase):
         self.prop = Property(
             id="test-property", provider="cloudbeds", source_id="test-source",
             name="Test Hotel", timezone=ZoneInfo("UTC"),
-            emails=frozenset({email}), token_env="TEST_PMS_TOKEN",
+            emails=frozenset({email}), token_env="TEST_PMS_TOKEN", history_from=date(2024, 1, 1),
         )
         app.dependency_overrides[require_user] = lambda: {"email": email}
         self.addCleanup(app.dependency_overrides.pop, require_user, None)
@@ -39,12 +39,12 @@ class ChatFastPathTests(PostgresTestCase):
             "canceled": encode({"start": "2026-11-24", "end": "2026-11-26", "status": "canceled"}),
             "other-day": encode({"start": "2026-11-25", "end": "2026-11-26", "status": "confirmed"}),
         })
-        composition = patch("llm.grounded_answer", return_value="Model reply.")
+        composition = patch("chat.llm.grounded_answer", return_value="Model reply.")
         self.compose = composition.start()
         self.addCleanup(composition.stop)
         for mock in (
-            patch("pms_config.properties", return_value={self.prop.id: self.prop}),
-            patch("pms_cache.cache", return_value=self.cache),
+            patch("pms.pms_config.properties", return_value={self.prop.id: self.prop}),
+            patch("pms.snapshots.pms_cache.cache", return_value=self.cache),
         ):
             mock.start()
             self.addCleanup(mock.stop)
@@ -55,7 +55,7 @@ class ChatFastPathTests(PostgresTestCase):
         })
 
     def test_explicit_daily_count_uses_warm_cache_as_model_evidence(self):
-        with patch("orchestrator.run_chat") as model, patch.object(self.cache, "adapter") as provider:
+        with patch("chat.orchestrator.run_chat") as model, patch.object(self.cache, "adapter") as provider:
             response = self.ask("How many arrivals on 2026-11-24?")
         self.assertEqual(response.status_code, 200)
         usage = response.json()["tool_calls"][0]
@@ -66,7 +66,7 @@ class ChatFastPathTests(PostgresTestCase):
         provider.assert_not_called()
 
     def test_date_outside_coverage_is_unavailable_instead_of_zero(self):
-        with patch("orchestrator.run_chat") as model:
+        with patch("chat.orchestrator.run_chat") as model:
             response = self.ask("How many arrivals on 2026-12-01?")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["data_status"]["get_arrivals"]["error"],
@@ -81,7 +81,7 @@ class ChatFastPathTests(PostgresTestCase):
         self.store.set_fields(self.key, mapping={"eligible": encode(row), "@revision": "booking-revision"})
         worker = PMSQueries(PMSCache(self.store, None), self.prop, warm_daily=True)
         self.assertEqual(worker.execute("get_booking_activity", args)["count"], 1)
-        with patch("orchestrator.run_chat") as model, patch.object(self.cache, "adapter") as provider, \
+        with patch("chat.orchestrator.run_chat") as model, patch.object(self.cache, "adapter") as provider, \
                 patch.object(self.store, "scan_fields", wraps=self.store.scan_fields) as scan:
             response = self.ask("How many new bookings on 2026-11-24?")
         self.assertIn("Model reply.", response.json()["answer"])
@@ -105,9 +105,9 @@ class ChatFastPathTests(PostgresTestCase):
             "next-day": encode({**record, "created_at": "2026-12-11T18:45:00+00:00"}),
             "missing": encode(record),
         })
-        with (patch("pms_config.properties", return_value={prop.id: prop}),
-              patch("orchestrator.run_chat") as model,
-              patch("chat_knowledge.answer_from_knowledge") as embeddings,
+        with (patch("pms.pms_config.properties", return_value={prop.id: prop}),
+              patch("chat.orchestrator.run_chat") as model,
+              patch("chat.chat_knowledge.answer_from_knowledge") as embeddings,
               patch.object(self.cache, "adapter") as provider):
             latest = self.ask("what was the latest reservation done on 11 DEC?", snapshot_date="2026-12-14").json()
             first = self.ask("Which booking was created first on December 11th?", snapshot_date="2026-12-14").json()
@@ -127,7 +127,7 @@ class ChatFastPathTests(PostgresTestCase):
         provider.assert_not_called()
 
     def test_cold_revenue_passes_missing_status_to_model(self):
-        with patch("orchestrator.run_chat") as model, patch.object(self.cache, "adapter") as provider:
+        with patch("chat.orchestrator.run_chat") as model, patch.object(self.cache, "adapter") as provider:
             response = self.ask("How much revenue on 2026-11-24?")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["data_status"]["calculate_revenue"],
@@ -152,8 +152,8 @@ class ChatFastPathTests(PostgresTestCase):
         worker = PMSQueries(PMSCache(self.store, None), prop, dashboard=True, warm_daily=True)
         self.assertEqual(worker.execute("get_occupancy", args)["booked_occupancy_percent"], 50)
         self.assertEqual(worker.execute("calculate_revenue", args)["totals"], {"USD": "125.50"})
-        with patch("pms_config.properties", return_value={prop.id: prop}), \
-                patch("orchestrator.run_chat") as model, \
+        with patch("pms.pms_config.properties", return_value={prop.id: prop}), \
+                patch("chat.orchestrator.run_chat") as model, \
                 patch.object(self.store, "scan_fields", wraps=self.store.scan_fields) as scan:
             occupancy = self.ask("What's the booked occupancy on 2026-11-24?")
             revenue = self.ask("How much revenue on 2026-11-24?")
@@ -170,7 +170,7 @@ class ChatFastPathTests(PostgresTestCase):
     def test_daily_movement_reuses_counts_until_reservation_revision_changes(self):
         self.ask("How many scheduled check-ins on 2026-11-24?")
         with patch.object(self.store, "scan_fields", wraps=self.store.scan_fields) as scan, \
-                patch("orchestrator.run_chat") as model:
+                patch("chat.orchestrator.run_chat") as model:
             warm = self.ask("How many arrivals on 2026-11-24?")
             self.assertEqual(warm.json()["tool_calls"][0]["movement"]["count"], 1)
             scan.assert_not_called()
@@ -185,7 +185,7 @@ class ChatFastPathTests(PostgresTestCase):
 
     def test_cache_connection_error_is_passed_to_the_model(self):
         with patch.object(self.cache, "scan", side_effect=StorageError), \
-                patch("orchestrator.run_chat") as model:
+                patch("chat.orchestrator.run_chat") as model:
             response = self.ask("How many departures on 2026-11-24?")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["data_status"]["get_departures"]["error"], "pms_cache_unavailable")
@@ -203,7 +203,7 @@ class ChatFastPathTests(PostgresTestCase):
             "role": "assistant",
             "text": "Would you like a list of reservations for another date or a breakdown by reservation status?",
         }]
-        with patch("orchestrator.run_chat", return_value={"answer": "Which option would you prefer?"}) as model, patch("pms_cache.cache") as cache:
+        with patch("chat.orchestrator.run_chat", return_value={"answer": "Which option would you prefer?"}) as model, patch("pms.snapshots.pms_cache.cache") as cache:
             response = self.ask("yes", history=history)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["answer"], "Which option would you prefer?")

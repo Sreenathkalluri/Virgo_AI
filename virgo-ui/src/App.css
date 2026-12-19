@@ -86,9 +86,60 @@ small, time { font-size: 12px; }
   background: url('/virgo-mark.svg') center / contain no-repeat;
 }
 .sidebar-property { margin: 16px 2px 20px; }
-.sidebar-property select { width: 100%; padding-inline: 6px; background: transparent; border-color: transparent; color: var(--virgo-text-3); font-size: 12px; text-overflow: ellipsis; }
 .sidebar-property-scope { display: block; padding: 8px 6px; border: 1px solid transparent; color: var(--virgo-text-3); font-size: 12px; }
-.sidebar-property select:hover { border-color: var(--virgo-line); }
+:is(select[name="workspace-property"], select[name="mobile-property"]) {
+  appearance: none;
+  width: 100%;
+  min-height: 36px;
+  padding: 8px 30px 8px 9px;
+  border: 1px solid var(--virgo-line);
+  border-radius: var(--virgo-radius-item);
+  background-color: var(--virgo-surface-2);
+  background-image: linear-gradient(45deg, transparent 50%, var(--virgo-text-3) 50%), linear-gradient(135deg, var(--virgo-text-3) 50%, transparent 50%);
+  background-position: right 17px center, right 12px center;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+  color: var(--virgo-text-2);
+  font-size: 12px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+select[name="workspace-property"] { border-color: transparent; background-color: transparent; }
+:is(select[name="workspace-property"], select[name="mobile-property"]):hover { background-color: var(--virgo-surface-3); }
+:is(select[name="workspace-property"], select[name="mobile-property"]):focus-visible { border-color: var(--virgo-border-hover); }
+:is(select[name="workspace-property"], select[name="mobile-property"]):disabled { opacity: .6; cursor: default; }
+:is(select[name="workspace-property"], select[name="mobile-property"]) option { color: var(--virgo-text-2); background: var(--virgo-surface-2); }
+@supports (appearance: base-select) and selector(::picker(select)) {
+  :is(select[name="workspace-property"], select[name="mobile-property"]),
+  :is(select[name="workspace-property"], select[name="mobile-property"])::picker(select) { appearance: base-select; }
+  :is(select[name="workspace-property"], select[name="mobile-property"])::picker-icon { display: none; }
+  :is(select[name="workspace-property"], select[name="mobile-property"])::picker(select) {
+    margin-top: 3px;
+    padding: 4px;
+    max-width: min(24rem, calc(100vw - 24px));
+    max-height: min(20rem, 45dvh);
+    overflow: auto;
+    border: 1px solid var(--virgo-line);
+    border-radius: var(--virgo-radius-item);
+    background: var(--virgo-surface-2);
+    box-shadow: 0 4px 12px var(--virgo-line);
+  }
+  :is(select[name="workspace-property"], select[name="mobile-property"]) option {
+    min-height: 34px;
+    padding: 7px 9px;
+    border-radius: 8px;
+    font-size: 12px;
+    white-space: normal;
+  }
+  :is(select[name="workspace-property"], select[name="mobile-property"]) option:checked { background: var(--virgo-surface-3); color: var(--virgo-text); font-weight: 600; }
+  :is(select[name="workspace-property"], select[name="mobile-property"]) option::checkmark { color: var(--virgo-primary-dim); }
+  :is(select[name="workspace-property"], select[name="mobile-property"]) option:hover,
+  :is(select[name="workspace-property"], select[name="mobile-property"]) option:focus-visible { background: var(--virgo-surface-3); }
+}
+@media (max-width: 540px) {
+  select[name="mobile-property"] { font-size: 16px; }
+}
 .sidebar nav { display: grid; gap: 4px; }
 .nav-item {
   display: flex;

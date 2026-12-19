@@ -2,13 +2,14 @@
 
 from datetime import date, datetime, timedelta
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
 
 from main import app, require_user
-from pms_config import Property
+from pms.pms_config import Property
+from pms.reporting.pms_queries import PMSQueries
 
 
 class DashboardContractTests(TestCase):
@@ -18,7 +19,7 @@ class DashboardContractTests(TestCase):
         self.prop = Property(
             id="test-property", provider="cloudbeds", source_id="test-source",
             name="Test Hotel", timezone=ZoneInfo("UTC"),
-            emails=frozenset({self.user["email"]}), token_env="TEST_PMS_TOKEN",
+            emails=frozenset({self.user["email"]}), token_env="TEST_PMS_TOKEN", history_from=date(2024, 1, 1),
         )
         self.day = datetime.now(self.prop.timezone).date().isoformat()
         self.body = {"hotel_id": self.prop.id, "snapshot_date": self.day}
@@ -28,7 +29,7 @@ class DashboardContractTests(TestCase):
         self.addCleanup(app.dependency_overrides.pop, require_user, None)
 
     def test_health_does_not_connect_to_postgresql(self):
-        with patch("api_dependencies.psycopg.connect") as connect:
+        with patch("accounts.api_dependencies.psycopg.connect") as connect:
             response = self.client.get("/health")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"status": "ok"})
@@ -53,7 +54,7 @@ class DashboardContractTests(TestCase):
     def test_property_access_is_checked_before_opening_cache(self):
         self.authorize()
         self.user["email"] = "other@example.com"
-        with patch("pms_config.properties", return_value={self.prop.id: self.prop}), \
+        with patch("pms.pms_config.properties", return_value={self.prop.id: self.prop}), \
                 patch("routes.pms.cache") as cache:
             response = self.client.post("/hotels/dashboard", json=self.body)
         self.assertEqual(response.status_code, 404)
@@ -70,17 +71,20 @@ class DashboardContractTests(TestCase):
             "get_cloudbeds_dashboard": {"status": {"error": "cache_warming"}},
             "get_operational_occupancy": {"error": "cache_warming"},
         }
-        with patch("pms_config.properties", return_value={self.prop.id: self.prop}), \
+        with patch("pms.pms_config.properties", return_value={self.prop.id: self.prop}), \
                 patch("routes.pms.cache") as cache, \
                 patch("routes.pms.perf_counter", side_effect=[0, .001, 0, .006, 0, .002, 0, .003, 0, .004, 0, .005, 0, .007] * 2), \
                 patch("routes.pms.PMSQueries.execute", side_effect=lambda name, _: query_results[name]):
             cache.return_value.metadata.return_value = {"available": False}
+            cache.return_value.dashboard_sync_candidates.return_value = ("reservations", "guests")
             cache.return_value.cloudbeds_dashboard.return_value = {"status": {"error": "cache_warming"}}
             current = self.client.post("/hotels/dashboard", json=self.body)
             legacy = self.client.get(f"/hotels/{self.prop.id}/dashboard", params={"snapshot_date": self.day})
         self.assertEqual(current.status_code, 200)
         self.assertEqual(current.json(), legacy.json())
         self.assertEqual(current.json()["arrivalsToday"], 2)
+        self.assertEqual(current.json()["syncingDatasets"], ["reservations", "guests"])
+        cache.return_value.enqueue_snapshot_refreshes.assert_called_with(self.prop, ("reservations", "guests"))
         self.assertEqual(current.json()["bookingActivity"]["count"], 5)
         self.assertEqual(current.json()["roomInventory"]["record_count"], 12)
         self.assertEqual(current.json()["retrievalMs"], {
@@ -114,3 +118,24 @@ class DashboardContractTests(TestCase):
         self.assertEqual(report["points"][1], {
             "date": (start + timedelta(days=1)).isoformat(), "occupancy": None, "comparison": None,
         })
+
+    def test_previous_daily_financial_summary_remains_visible_during_refresh(self):
+        service = Mock()
+        service.query_summary.return_value = None
+        query = PMSQueries(service, self.prop, allow_stale=True, dashboard=True, defer_daily=True)
+        day = date.fromisoformat(self.day)
+        meta = {"available": True, "fresh": True, "_revision": "new", "reconciled_at": "new-snapshot",
+                "_daily_summary": {"revision": "prior", "summarized_at": "2026-01-01T12:00:00+00:00",
+                                   "summary": {"count": 4, "totals": {"USD": "250"}}}}
+
+        def pages():
+            self.fail("the cached dashboard read opened the raw financial pages")
+            yield []
+
+        with patch.object(query, "covered", return_value=(meta, pages())):
+            result = query.execute("calculate_revenue", {"start": self.day, "end": (day + timedelta(days=1)).isoformat()})
+        self.assertEqual(result["totals"], {"USD": "250"})
+        self.assertFalse(result["data"]["fresh"])
+        self.assertEqual(result["data"]["error"], "summary_refresh_pending")
+        self.assertEqual(result["data"]["summary_published_at"], "2026-01-01T12:00:00+00:00")
+        self.assertNotIn("reconciled_at", result["data"])

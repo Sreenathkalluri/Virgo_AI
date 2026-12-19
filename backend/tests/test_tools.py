@@ -2,7 +2,7 @@ import json
 import unittest
 from unittest.mock import MagicMock, patch
 from fastapi import HTTPException
-from orchestrator import run_chat
+from chat.orchestrator import run_chat
 
 
 
@@ -13,7 +13,7 @@ def call(name,args=None,identifier="c1"):
 
 
 class ToolTests(unittest.TestCase):
-    @patch("orchestrator.complete_message")
+    @patch("chat.orchestrator.complete_message")
     def test_selection_before_executor_and_tool_result_roundtrip(self,complete):
         executor=MagicMock(return_value={
             "average":82.7,"source":{"snapshot_id":1,"hotel_id":"hotel-001","snapshot_date":"2026-10-21"}})
@@ -33,14 +33,14 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(result["answer"], "82.7%")
         executor.assert_called_once()
 
-    @patch("orchestrator.complete_message")
+    @patch("chat.orchestrator.complete_message")
     def test_unrelated_question_never_connects(self,complete):
         complete.return_value=({"role":"assistant","content":"I answer hotel questions."},"test")
         executor=MagicMock()
         run_chat("Tell a joke","hotel-001","2026-10-21",tool_executor=executor)
         executor.assert_not_called()
 
-    @patch("orchestrator.complete_message")
+    @patch("chat.orchestrator.complete_message")
     def test_general_question_uses_the_model_without_hotel_tools(self,complete):
         executor=MagicMock()
         for question in ("What is AI?", "What is Gen-AI?", "Write Python code"):
@@ -50,14 +50,14 @@ class ToolTests(unittest.TestCase):
                 self.assertEqual(result["answer"], "An unchecked general answer.")
         executor.assert_not_called()
 
-    @patch("orchestrator.complete_message")
+    @patch("chat.orchestrator.complete_message")
     def test_limits(self,complete):
         complete.side_effect=[(call("get_operational_occupancy",identifier=f"c{i}"),"test") for i in range(5)]
         with self.assertRaises(HTTPException):
             run_chat("Review","hotel-001","2026-10-21",tool_executor=MagicMock(return_value={}))
         self.assertEqual(complete.call_args.kwargs["tool_choice"],"none")
 
-    @patch('orchestrator.complete_message')
+    @patch('chat.orchestrator.complete_message')
     def test_scope_refusal_after_search_is_short(self,complete):
         complete.side_effect=[(call('search_hotel_knowledge',{'query':'RAG'}),'test'),
             ({'role':'assistant','content':"I can only answer questions supported by this property's imported Cloudbeds data. I searched for RAG."},'test')]
@@ -67,7 +67,7 @@ class ToolTests(unittest.TestCase):
         self.assertTrue(result['scope_refusal'])
         self.assertEqual(len(result['tools_used']),1)
 
-    @patch('orchestrator.complete_message')
+    @patch('chat.orchestrator.complete_message')
     def test_missing_hotel_data_is_not_normalized_to_scope_refusal(self,complete):
         complete.side_effect=[(call('get_operational_occupancy'),'test'),
             ({'role':'assistant','content':'No imported dashboard exists for this date.'},'test')]

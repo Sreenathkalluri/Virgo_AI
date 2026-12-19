@@ -12,7 +12,6 @@ export function watchDashboard(
   let watchdog: number | undefined;
   let delay = 1000;
   let revision: string | undefined;
-  let consecutiveFailures = 0;
 
   function connect() {
     if (document.hidden) return;
@@ -35,7 +34,6 @@ export function watchDashboard(
       if (typeof received !== 'string') return;
       waitForHeartbeat();
       delay = 1000;
-      consecutiveFailures = 0;
       if (revision !== received) {
         revision = received;
         onRevision(received);
@@ -45,9 +43,8 @@ export function watchDashboard(
       if (socket !== connection) return;
       stop();
       onOffline();
-      consecutiveFailures += 1;
-      if (consecutiveFailures >= 3 || [1000, 1008].includes(event.code)) return;
-      retry = window.setTimeout(connect, delay);
+      if ([1000, 1008].includes(event.code)) return;
+      retry = window.setTimeout(connect, delay * (0.75 + Math.random() * 0.5));
       delay = Math.min(delay * 2, 30_000);
     };
   }
@@ -66,7 +63,6 @@ export function watchDashboard(
       stop();
       onOffline();
     } else {
-      consecutiveFailures = 0;
       delay = 1000;
       connect();
     }

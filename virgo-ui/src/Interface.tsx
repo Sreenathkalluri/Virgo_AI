@@ -63,7 +63,8 @@ type MewsMetrics = {
   availability: { groups: { type: string; categories: MewsCategory[] }[]; category_count: number; expected_category_count: number } | null;
 };
 
-export type DatasetStatus = { available?: boolean; fresh?: boolean; complete?: boolean; reconciled_at?: string; polled_through?: string; error?: string; source?: string };
+export type DatasetStatus = { available?: boolean; fresh?: boolean; complete?: boolean; reconciled_at?: string; polled_through?: string; summary_published_at?: string; error?: string; source?: string };
+type DashboardSyncStatus = { syncingDatasets?: string[] };
 type DashboardFinance = { totals?: Record<string, string> | null; roomRevenue?: Record<string, string> | null; basis?: string; count?: number; status: DatasetStatus };
 type OperationalOccupancy = {
   housekeeping_occupied_rooms?: number | null;
@@ -106,7 +107,7 @@ export type Integration = {
     operational_occupancy: boolean;
   };
 };
-export type Dashboard = { integration?: Integration; date?: string; liveUpdates?: boolean; availabilitySync?: AvailabilitySyncStatus; retrievalMs?: Partial<Record<string, number>>; occupancyScope?: string; occupancyBasis?: string; operationalOccupancy?: OperationalOccupancy; cloudbedsDashboard?: CloudbedsDashboard; bookingActivity?: { count: number | null; status: DatasetStatus }; roomInventory?: RoomInventory | null; isFuture?: boolean; reportingToday?: string; reportingTimeZone?: string; reservationActivity?: { status?: DatasetStatus; total: number | null; byStatus: Record<string, number>; averageStayNights: number | null }; financial?: Record<string, DashboardFinance>; dataStatus?: Record<string, DatasetStatus>; provider?: string; report_type?: 'daily_reservations'; mews_metrics?: MewsMetrics; kpis: Record<string, number | null>; arrivalsToday: number | null; departuresToday: number | null; activity: Record<string, number | null>; roomBlocks: Record<string, number | null> };
+export type Dashboard = DashboardSyncStatus & { billActivity?: { count: number | null; byStatus: Record<string, number>; status: DatasetStatus }; integration?: Integration; date?: string; liveUpdates?: boolean; availabilitySync?: AvailabilitySyncStatus; retrievalMs?: Partial<Record<string, number>>; occupancyScope?: string; occupancyBasis?: string; operationalOccupancy?: OperationalOccupancy; cloudbedsDashboard?: CloudbedsDashboard; bookingActivity?: { count: number | null; createdCount?: number | null; modifiedCount?: number | null; status: DatasetStatus }; roomInventory?: RoomInventory | null; isFuture?: boolean; reportingToday?: string; reportingTimeZone?: string; reservationActivity?: { status?: DatasetStatus; total: number | null; byStatus: Record<string, number>; averageStayNights: number | null }; financial?: Record<string, DashboardFinance>; dataStatus?: Record<string, DatasetStatus>; provider?: string; report_type?: 'daily_reservations'; mews_metrics?: MewsMetrics; kpis: Record<string, number | null>; arrivalsToday: number | null; departuresToday: number | null; activity: Record<string, number | null>; roomBlocks: Record<string, number | null> };
 
 function dashboardSectionStatuses(data: Dashboard) {
   return [
@@ -129,7 +130,7 @@ function dashboardPendingSections(data: Dashboard) {
 }
 
 function refreshStatus(status: DatasetStatus) {
-  const asOf = status.polled_through ?? status.reconciled_at;
+  const asOf = status.polled_through ?? status.reconciled_at ?? status.summary_published_at;
   if (!asOf) return status.error?.replaceAll('_', ' ') ?? 'Data unavailable';
   const time = new Date(asOf).toLocaleString();
   if (status.source === 'daily_history') return `Archived ${time}`;
@@ -483,7 +484,7 @@ function DashboardView({ data, loading, date, provider, source, guestName, dateC
     status?.source !== 'daily_history' && (
       (status?.error === 'provider_rate_limited' && status.available) ||
       (['reservations', 'occupancy'].includes(section) && status?.available !== false &&
-        (status?.polled_through || status?.reconciled_at) && !status.fresh)
+        (status?.polled_through || status?.reconciled_at || status?.summary_published_at) && !status.fresh)
     )).map(([section]) => section);
   const archivedSections = statuses.filter(([, status]) => status?.source === 'daily_history').map(([section]) => section);
   const waitingSections = pendingSections.filter(section =>
@@ -504,7 +505,10 @@ function DashboardView({ data, loading, date, provider, source, guestName, dateC
   const period = new Date(`${date}T12:00:00`);
   const periodSource = `${source} · ${chatHistoryDate.format(period)}`;
   const bookingActivity = [
-    { label: 'New bookings', icon: '+', detail: 'Created on this date', value: data?.bookingActivity?.count ?? data?.activity?.bookings },
+    { label: 'New bookings', icon: '+', detail: 'Created on this date', value: data?.bookingActivity?.createdCount ?? data?.bookingActivity?.count ?? data?.activity?.bookings },
+    ...(data?.bookingActivity?.modifiedCount != null ? [
+      { label: 'Modified bookings', icon: '↻', detail: 'Latest change on this date', value: data.bookingActivity.modifiedCount },
+    ] : []),
     { label: 'Cancellations', icon: '×', detail: 'Reported for this date', value: data?.cloudbedsDashboard?.metrics?.cancellations ?? data?.activity?.cancellations },
     { label: 'Scheduled arrivals', icon: '↓', detail: 'Expected check-ins', value: data?.arrivalsToday },
     { label: 'Scheduled departures', icon: '↑', detail: 'Expected check-outs', value: data?.departuresToday },
@@ -534,7 +538,7 @@ function DashboardView({ data, loading, date, provider, source, guestName, dateC
         <MetricCard source={source} kind="booked" label="Booked rooms" value={data.kpis.roomsOccupied} detail={occupancyRefreshing ? occupancyWaitingDetail : data.occupancyScope || 'Selected night'}/>
         <MetricCard source={source} kind="unbooked" label="Unbooked rooms" value={data.kpis.roomsAvailable} detail={occupancyRefreshing ? occupancyWaitingDetail : 'Selected night'}/>
         {data.isFuture
-          ? <MetricCard source={source} kind="bookings" label="New bookings" value={data.bookingActivity?.count} detail="Created on this date"/>
+          ? <MetricCard source={source} kind="bookings" label="New bookings" value={data.bookingActivity?.createdCount ?? data.bookingActivity?.count} detail="Created on this date"/>
           : <MetricCard kind="money" label={mewsRevenue ? 'Net order-item revenue' : date === data.reportingToday ? 'Revenue today' : 'Daily revenue'}
               source={mewsRevenue ? undefined : source}
               totals={revenue?.totals} value={revenue?.totals && Object.keys(revenue.totals).length === 0 ? 'No entries' : null}
@@ -613,7 +617,7 @@ function DashboardView({ data, loading, date, provider, source, guestName, dateC
         <section className="panel briefing-finance">
           <div className="panel-heading"><h2>Financial activity</h2><p>Selected date</p></div>
           {data.isFuture ? <p className="panel-footnote">Posted figures are available through today.</p> :
-            !Object.keys(data.financial ?? {}).length ? <p className="panel-footnote">Financial figures are unavailable.</p> :
+            !Object.keys(data.financial ?? {}).length && !data.billActivity ? <p className="panel-footnote">Financial figures are unavailable.</p> :
             <ul className="briefing-finance-list">
               {Object.entries(data.financial ?? {}).map(([label, result]) => <li key={label}>
                 <strong>{label === 'revenue' ? 'Revenue' : 'Payments'}</strong>
@@ -626,6 +630,15 @@ function DashboardView({ data, loading, date, provider, source, guestName, dateC
                   ? 'PMS rate limit. Sync will retry.' : result.status.error?.replaceAll('_', ' ') ?? 'Awaiting a fresh financial sync'}</p>}
                 {result.totals != null && <RetrievalTime milliseconds={data.retrievalMs?.[label]}/>}
               </li>)}
+              {data.billActivity && <li>
+                <strong>Bills created</strong>
+                <div className="briefing-finance-amount">{displayNumber(data.billActivity.count)}</div>
+                {data.billActivity.count != null && Object.entries(data.billActivity.byStatus).map(([status, count]) =>
+                  <p key={status} className="panel-footnote">{status.replaceAll('_', ' ')} · {displayNumber(count)}</p>,
+                )}
+                {(data.billActivity.count == null || !data.billActivity.status.fresh || !data.billActivity.status.complete) &&
+                  <p className="panel-footnote">{refreshStatus(data.billActivity.status)}</p>}
+              </li>}
             </ul>}
         </section>
       </div>
@@ -704,10 +717,11 @@ export default function Interface() {
   const [manualDashboardRefresh, setManualDashboardRefresh] = useState(false);
   const [dismissedDashboardNotice, setDismissedDashboardNotice] = useState<string>();
   const dashboardFetching = loading || manualDashboardRefresh && refreshing || availabilityFeedback === 'requesting';
+  const datasetSyncPending = Boolean(data?.syncingDatasets?.length);
   const dashboardWaiting = availabilityFeedback === 'queued' || availabilityFeedback === 'rate_limited'
     || data?.availabilitySync === 'queued' || data?.availabilitySync === 'rate_limited'
-    || Boolean(data && dashboardPendingSections(data).length);
-  const dashboardNoticeKey = JSON.stringify([hotel, date, dashboardFetching]);
+    || datasetSyncPending || Boolean(data && dashboardPendingSections(data).length);
+  const dashboardNoticeKey = JSON.stringify([hotel, date, dashboardFetching, datasetSyncPending]);
   const showDashboardNotice = page === 'Dashboards' && Boolean(hotel)
     && (dashboardFetching || dashboardWaiting) && dismissedDashboardNotice !== dashboardNoticeKey;
   const selectedProperty = hotels.find(property => property.id === hotel);
@@ -915,6 +929,7 @@ export default function Interface() {
     let supportsAvailabilitySync = false;
     let monitoringAvailability = false;
     let requestingAvailability = false;
+    let lastReportingToday: string | undefined;
     let backoff = 1000;
     function schedule(delay: number) {
       window.clearTimeout(refresh);
@@ -935,6 +950,11 @@ export default function Interface() {
         const result: Dashboard = await api('/hotels/dashboard', { hotel_id: hotel, snapshot_date: date }, controller.signal);
         if (controller.signal.aborted) return;
         if (result.date && result.date !== date) throw new Error('The report returned a different date. Retrying the selected date.');
+        if (lastReportingToday === date && result.reportingToday && result.reportingToday > date) {
+          setDate(result.reportingToday);
+          return;
+        }
+        lastReportingToday = result.reportingToday;
         setDashboardError('');
         setData(result);
         setUpdatedAt(new Date());
@@ -953,7 +973,8 @@ export default function Interface() {
           setAvailabilityFeedback(result.availabilitySync);
           monitoringAvailability = result.availabilitySync === 'queued' || result.availabilitySync === 'rate_limited';
         }
-        needsRetry = monitoringAvailability || dashboardPendingSections(result).length > 0;
+        needsRetry = monitoringAvailability || Boolean(result.syncingDatasets?.length)
+          || dashboardPendingSections(result).length > 0;
       } catch (error) {
         needsRetry = true;
         if (!controller.signal.aborted) setDashboardError((error as Error).message);
@@ -977,7 +998,7 @@ export default function Interface() {
       if (!document.hidden) schedule(1000);
     };
     document.addEventListener('visibilitychange', visible);
-    schedule(1000);
+    void loadDashboard();
     async function refreshSelectedReport() {
       if (!supportsAvailabilitySync) {
         await loadDashboard();
@@ -1016,18 +1037,26 @@ export default function Interface() {
     };
   }, [hotel, date, user, page]);
   useEffect(() => {
-    if (!user || !hotel || page !== 'Dashboards' || !updatedAt) return;
+    if (!user || !hotel || page !== 'Dashboards') return;
     const controller = new AbortController();
     const url = `/api/hotels/${encodeURIComponent(hotel)}/occupancy-pacing?start=${encodeURIComponent(date)}`;
-    void fetch(url, { credentials: 'include', signal: controller.signal })
-      .then(async response => response.ok ? await response.json() as PacingReport : null)
-      .catch(() => null)
-      .then(report => {
-        if (!controller.signal.aborted) setPacing(previous =>
-          report || previous?.key !== pacingKey ? { key: pacingKey, report } : previous);
-      });
-    return () => controller.abort();
-  }, [user, hotel, date, page, updatedAt, pacingKey]);
+    let timer: number | undefined;
+    async function loadPacing() {
+      if (!document.hidden) {
+        const report = await fetch(url, { credentials: 'include', signal: controller.signal })
+          .then(async response => response.ok ? await response.json() as PacingReport : null)
+          .catch(() => null);
+        if (controller.signal.aborted) return;
+        setPacing(previous => report || previous?.key !== pacingKey ? { key: pacingKey, report } : previous);
+      }
+      timer = window.setTimeout(() => void loadPacing(), DASHBOARD_REFRESH_MS);
+    }
+    void loadPacing();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [user, hotel, date, page, pacingKey]);
   async function authenticate(event: FormEvent) {
     event.preventDefault(); setAuthBusy(true); setError(''); setNotice('');
     try { const r = await api(signup ? '/auth/signup' : '/auth/login', { email, password }); setPassword(''); if (signup) { setSignup(false); setNotice('Account created. Sign in with your email and password.'); } else setUser(r.user.email); } catch(e) { setError((e as Error).message); } finally { setAuthBusy(false); }
@@ -1202,7 +1231,7 @@ export default function Interface() {
         <form className="auth-card" onSubmit={authenticate} aria-labelledby="auth-heading" aria-busy={authBusy}>
           <header key={signup ? "signup" : "signin"}>
             <h1 id="auth-heading" className="heading-5" tabIndex={-1}>{signup ? 'Create your account' : 'Sign in to Virgo'}</h1>
-            <p className="body-6">{signup ? 'Use the email address approved by your administrator.' : 'Enter your email and password to open your hotel workspace.'}</p>
+            <p className="body-6">{signup ? 'Create an account with your email and a strong password.' : 'Enter your email and password to open your hotel workspace.'}</p>
           </header>
           <div className="auth-fields">
             <label className="title-4">Email address<input name="email" className="body-3" type="email" autoComplete="email" placeholder="you@example.com" required value={email} onChange={event => setEmail(event.target.value)}/></label>
@@ -1412,7 +1441,9 @@ export default function Interface() {
             : 'Loading the report for the selected date.'
             : availabilityFeedback === 'rate_limited' || data?.availabilitySync === 'rate_limited'
               ? 'The PMS is limiting requests. Virgo will check again automatically.'
-              : 'Some figures are still syncing. Virgo will check again automatically.'}
+              : datasetSyncPending
+                ? 'Virgo is fetching updated PMS data and saving it to PostgreSQL. This may take a while. Saved figures stay visible and the report updates automatically.'
+                : 'Some figures are still syncing. Virgo will check again automatically.'}
           onDismiss={() => setDismissedDashboardNotice(dashboardNoticeKey)}/>}
         {page === 'Dashboards' && availabilityFeedback && !showDashboardNotice &&
           <p className="banner availability-sync-notice" role="status">{availabilitySyncLabels[availabilityFeedback]}</p>}
@@ -1425,10 +1456,6 @@ export default function Interface() {
                 <PortfolioPropertyPicker properties={hotels} selected={portfolioHotels} limit={5} disabled={busy}
                   hint={portfolioHotels.length < 2 ? 'Select at least 2 to compare' : conversationId ? 'Applying starts a new analysis' : undefined}
                   onChange={ids => updatePortfolio(ids, portfolioDate)}/>
-                <ReportDatePicker value={portfolioDate} disabled={busy || !hotels.length}
-                  onChange={nextDate => {
-                    if (nextDate !== portfolioDate) updatePortfolio(portfolioHotels, nextDate);
-                  }}/>
               </div>}
               <section className={`chat ${messages.length ? 'chat-conversation' : 'chat-empty'}`}
                 ref={chatContent} tabIndex={messages.length ? 0 : undefined} aria-label={comparingProperties ? 'Portfolio analysis' : 'Hotel chat'}>
@@ -1438,7 +1465,7 @@ export default function Interface() {
                     <p className="welcome-greeting">Hi{profile?.display_name ? `, ${profile.display_name}` : ' there'}</p>
                   </div>
                   <h1>{comparingProperties ? 'See how your hotels are performing' : 'Talk to your hotel like you talk to your team.'}</h1>
-                  <p>{comparingProperties ? 'Choose your properties and report date to get a combined answer with a breakdown for each hotel.'
+                  <p>{comparingProperties ? 'Choose your properties to get a combined answer with a breakdown for each hotel.'
                     : 'Ask one question about your hotel’s operations. Virgo shows the figures, where they came from and what the connected systems can tell you.'}</p>
                   <div className="suggestions" aria-label="Suggested questions">
                     {(comparingProperties ? ['Compare arrivals across the selected properties', 'Show new bookings for the selected properties', 'How much revenue did we post?'] : suggestions)

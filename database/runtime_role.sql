@@ -33,6 +33,10 @@ BEGIN
         'app_sessions', 'chat_history_conversations', 'chat_exchanges',
         'pms_cache_entries', 'pms_cache_items', 'pms_daily_metrics', 'pms_events', 'pms_sync_checkpoints',
         'pms_integration_pauses', 'pms_ignored_events', 'pms_records',
+        'mews_payments', 'mews_bills', 'mews_order_items', 'cloudbeds_payments', 'cloudbeds_financial_transactions',
+        'mews_reservations', 'mews_guests', 'mews_rooms', 'mews_services',
+        'cloudbeds_reservations', 'cloudbeds_guests', 'cloudbeds_rooms', 'cloudbeds_services',
+        'mews_availability_days', 'pms_sync_pages', 'pms_refresh_requests',
         'hotel_knowledge_corpora', 'hotel_knowledge_chunks'
     ] LOOP
         IF to_regclass('public.' || relation) IS NOT NULL THEN

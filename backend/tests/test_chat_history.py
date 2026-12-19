@@ -9,7 +9,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 import main
-from chat_history import purge_expired_history, retention_period, save_exchange
+from chat.chat_history import purge_expired_history, retention_period, save_exchange
 from postgres_fixture import PostgresTestCase
 
 
@@ -42,9 +42,9 @@ class ChatHistoryTests(PostgresTestCase):
         self.addCleanup(client.close)
         with (
             patch.dict(main.app.dependency_overrides, {main.require_user: lambda: user}),
-            patch("chat_history.connect", self.open_connection),
+            patch("chat.chat_history.connect", self.open_connection),
             patch("routes.chat.properties", return_value=hotels),
-            patch("pms_config.properties", return_value=hotels),
+            patch("pms.pms_config.properties", return_value=hotels),
             patch("routes.chat.answer_chat", return_value={"answer": "Ready"}) as answer,
         ):
             first = client.post(chat_path, json={
@@ -119,9 +119,9 @@ class ChatHistoryTests(PostgresTestCase):
         with (
             patch.dict("os.environ", {"CHAT_HISTORY_RETENTION_DAYS": "3"}),
             patch.dict(main.app.dependency_overrides, {main.require_user: lambda: user}),
-            patch("chat_history.connect", self.open_connection),
+            patch("chat.chat_history.connect", self.open_connection),
             patch("routes.chat.properties", return_value=hotels),
-            patch("pms_config.properties", return_value=hotels),
+            patch("pms.pms_config.properties", return_value=hotels),
             patch("routes.chat.answer_chat", return_value={"answer": "Still active."}),
         ):
             single = save_exchange(user["id"], "one", request, "Single answer.", asked_at)["conversation_id"]
@@ -205,9 +205,10 @@ class ChatHistoryTests(PostgresTestCase):
         chat_path = "/hotels/one/chat"
         with (
             patch.dict(main.app.dependency_overrides, {main.require_user: lambda: user}),
-            patch("chat_history.connect", self.open_connection),
+            patch("chat.chat_history.connect", self.open_connection),
             patch("routes.chat.properties", return_value=hotels),
-            patch("pms_config.properties", return_value=hotels),
+            patch("pms.pms_config.properties", return_value=hotels),
+            patch("chat.llm.grounded_answer", side_effect=lambda _, evidence, **kwargs: evidence["verified_comparison"]),
             patch("routes.chat.answer_chat", side_effect=provider_answer) as answer,
         ):
             denied = client.post(chat_path, json={**request, "additional_hotels": ["unknown"]})

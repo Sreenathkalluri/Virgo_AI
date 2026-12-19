@@ -9,15 +9,15 @@ import httpx
 from fastapi.testclient import TestClient
 from psycopg import sql
 
-from pms_adapter_cloudbeds import CloudbedsAdapter
-from pms_adapter_mews import MewsAdapter
-from pms_config import PMSError
-from pms_event_inbox import claim, purge
-from pms_webhook import InvalidWebhook, WebhookChange
+from pms.providers.pms_adapter_cloudbeds import CloudbedsAdapter
+from pms.providers.pms_adapter_mews import MewsAdapter
+from pms.pms_config import PMSError
+from pms.events.pms_event_inbox import claim, purge
+from pms.events.pms_webhook import InvalidWebhook, WebhookChange
 from postgres_fixture import PostgresTestCase
 from test_pms_live import property_context, reservation
-from pms_cache import PMSCache
-from postgres_store import PostgresStore, StorageError
+from pms.snapshots.pms_cache import PMSCache
+from storage.postgres_store import PostgresStore, StorageError
 
 
 class ProviderWebhookTests(TestCase):
@@ -65,7 +65,7 @@ class DurableInboxTests(PostgresTestCase):
     def saved_record(self):
         with self.store.transaction() as cursor:
             return cursor.execute("""
-                SELECT payload FROM pms_records WHERE scope = %s AND record_id = 'first'
+                SELECT payload FROM cloudbeds_reservations WHERE scope = %s AND record_id = 'first'
             """, (self.scope,)).fetchone()[0]
 
     def test_snapshot_poll_and_webhook_persist_beyond_cache(self):
@@ -166,10 +166,10 @@ class DurableInboxTests(PostgresTestCase):
         )
         with (patch("routes.pms.properties", return_value={"hotel": cloudbeds, "other": mews}),
               patch("routes.pms.cache", return_value=self.service),
-              patch("pms_worker.properties", return_value={"hotel": cloudbeds, "other": mews}),
-              patch("pms_worker.cache", return_value=self.service),
+              patch("pms.pms_worker.properties", return_value={"hotel": cloudbeds, "other": mews}),
+              patch("pms.pms_worker.cache", return_value=self.service),
               patch.dict("os.environ", {"PMS_BACKGROUND_WORKER": "0"}),
-              patch("pms_adapter_base.PMSAdapter.verify_webhook", return_value=True)):
+              patch("pms.providers.pms_adapter_base.PMSAdapter.verify_webhook", return_value=True)):
             with TestClient(main.app) as client:
                 with self.store.transaction() as cursor:
                     self.assertIsNotNone(cursor.execute("SELECT to_regclass('pms_events')").fetchone()[0])

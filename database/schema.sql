@@ -24,7 +24,8 @@ CREATE TABLE IF NOT EXISTS app_sessions (
 );
 CREATE INDEX IF NOT EXISTS app_sessions_user_idx ON app_sessions(user_id);
 
--- Explicit approval is required; existing accounts are NOT automatically approved.
+-- Legacy email allowlist retained for existing installations; authentication
+-- and signup no longer depend on this table. Property access uses PMS_PROPERTIES.
 CREATE TABLE IF NOT EXISTS approved_emails (
     email TEXT PRIMARY KEY,
     is_approved BOOLEAN NOT NULL DEFAULT TRUE,
@@ -119,6 +120,7 @@ CREATE TABLE IF NOT EXISTS pms_sync_checkpoints (
     scope text PRIMARY KEY,
     checkpoint timestamptz NOT NULL,
     last_full_sync timestamptz,
+    snapshot_metadata jsonb,
     updated_at timestamptz NOT NULL DEFAULT now()
 );
 REVOKE ALL ON pms_sync_checkpoints FROM PUBLIC;
@@ -169,10 +171,12 @@ CREATE TABLE IF NOT EXISTS pms_records (
     scope text NOT NULL,
     record_id text NOT NULL,
     payload jsonb NOT NULL,
+    source_payload jsonb,
     synced_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (scope, record_id)
 );
 REVOKE ALL ON pms_records FROM PUBLIC;
+CREATE INDEX IF NOT EXISTS pms_records_reporting_day_idx ON pms_records (scope, (payload ->> 'day'));
 
 -- Expiring property-scoped pgvector knowledge.
 CREATE EXTENSION IF NOT EXISTS vector;
@@ -191,5 +195,109 @@ CREATE UNLOGGED TABLE IF NOT EXISTS hotel_knowledge_chunks (
 );
 CREATE INDEX IF NOT EXISTS hotel_knowledge_embedding_idx
     ON hotel_knowledge_chunks USING hnsw (embedding vector_cosine_ops);
+
+
+
+ALTER TABLE pms_records ADD COLUMN IF NOT EXISTS source_payload jsonb;
+
+-- One canonical table per supported provider financial dataset. Keep the
+-- old generic rows as a pre-cutover copy for audit and rollback.
+DO $$
+DECLARE
+    dataset record;
+    missing bigint;
+BEGIN
+    LOCK TABLE pms_records IN SHARE MODE;
+    FOR dataset IN SELECT * FROM (VALUES
+        ('mews', 'payments', 'mews_payments'),
+        ('mews', 'bills', 'mews_bills'),
+        ('mews', 'financial_transactions', 'mews_order_items'),
+        ('cloudbeds', 'payments', 'cloudbeds_payments'),
+        ('cloudbeds', 'financial_transactions', 'cloudbeds_financial_transactions')
+    ) AS datasets(provider, resource, destination)
+    LOOP
+        EXECUTE format('CREATE TABLE IF NOT EXISTS %I (LIKE pms_records INCLUDING ALL)', dataset.destination);
+        EXECUTE format('REVOKE ALL ON %I FROM PUBLIC', dataset.destination);
+        IF obj_description(to_regclass(dataset.destination), 'pg_class') = 'Canonical financial storage migrated by Virgo 014' THEN
+            CONTINUE;
+        END IF;
+        EXECUTE format('
+            INSERT INTO %I (scope, record_id, payload, source_payload, synced_at)
+            SELECT scope, record_id, payload, source_payload, synced_at FROM pms_records
+            WHERE payload ->> ''pms'' = $1 AND split_part(scope, '':'', 4) = $2
+            ON CONFLICT (scope, record_id) DO NOTHING
+        ', dataset.destination) USING dataset.provider, dataset.resource;
+        EXECUTE format('
+            SELECT count(*) FROM pms_records AS original
+            WHERE original.payload ->> ''pms'' = $1 AND split_part(original.scope, '':'', 4) = $2
+                AND NOT EXISTS (
+                    SELECT 1 FROM %I AS migrated
+                    WHERE migrated.scope = original.scope AND migrated.record_id = original.record_id
+                )
+        ', dataset.destination) INTO missing USING dataset.provider, dataset.resource;
+        IF missing <> 0 THEN
+            RAISE EXCEPTION 'Incomplete financial migration for %', dataset.destination;
+        END IF;
+        EXECUTE format('COMMENT ON TABLE %I IS %L', dataset.destination,
+                       'Canonical financial storage migrated by Virgo 014');
+    END LOOP;
+END
+$$;
+
+DO $$
+DECLARE
+    provider text;
+    resource text;
+    destination text;
+BEGIN
+    LOCK TABLE pms_records IN SHARE MODE;
+    FOREACH provider IN ARRAY ARRAY['mews', 'cloudbeds'] LOOP
+        FOREACH resource IN ARRAY ARRAY['reservations', 'guests', 'rooms', 'services'] LOOP
+            destination := provider || '_' || resource;
+            IF obj_description(to_regclass(destination), 'pg_class') = 'Virgo operational storage migrated by 015' THEN
+                CONTINUE;
+            END IF;
+            EXECUTE format('CREATE TABLE IF NOT EXISTS %I (LIKE pms_records INCLUDING ALL)', destination);
+            EXECUTE format('REVOKE ALL ON %I FROM PUBLIC', destination);
+            EXECUTE format('
+                INSERT INTO %I (scope, record_id, payload, source_payload, synced_at)
+                SELECT scope, record_id, payload, source_payload, synced_at FROM pms_records
+                WHERE payload ->> ''pms'' = $1 AND split_part(scope, '':'', 4) = $2
+                ON CONFLICT (scope, record_id) DO NOTHING
+            ', destination) USING provider, resource;
+            EXECUTE format('COMMENT ON TABLE %I IS %L', destination, 'Virgo operational storage migrated by 015');
+        END LOOP;
+    END LOOP;
+END
+$$;
+
+CREATE TABLE IF NOT EXISTS pms_sync_pages (
+    scope text NOT NULL,
+    page_key text NOT NULL,
+    payload jsonb NOT NULL,
+    PRIMARY KEY (scope, page_key)
+);
+CREATE TABLE IF NOT EXISTS pms_refresh_requests (
+    queue_key text NOT NULL,
+    item text NOT NULL,
+    available_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (queue_key, item)
+);
+CREATE INDEX IF NOT EXISTS pms_refresh_requests_due_idx ON pms_refresh_requests (queue_key, available_at, item);
+CREATE TABLE IF NOT EXISTS mews_availability_days (
+    scope text NOT NULL,
+    report_date date NOT NULL,
+    payload jsonb NOT NULL,
+    captured_at timestamptz NOT NULL,
+    PRIMARY KEY (scope, report_date)
+);
+REVOKE ALL ON pms_sync_pages, pms_refresh_requests, mews_availability_days FROM PUBLIC;
+
+INSERT INTO pms_refresh_requests(queue_key, item, available_at)
+SELECT entry.name, item.field, to_timestamp(item.score)
+FROM pms_cache_entries entry JOIN pms_cache_items item ON item.entry_id = entry.id
+WHERE entry.name LIKE '%:snapshot-refresh' AND entry.expires_at > statement_timestamp() AND item.score IS NOT NULL
+ON CONFLICT DO NOTHING;
+
 
 COMMIT;

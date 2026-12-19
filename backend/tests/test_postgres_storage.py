@@ -3,17 +3,27 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
-from api_dependencies import connect
-from embeddings import DIMENSIONS, EmbeddingResult
-from knowledge import property_prefix, publish_knowledge, search_knowledge
+from accounts.api_dependencies import connect
+from knowledge_base.embeddings import DIMENSIONS, EmbeddingResult
+from knowledge_base.knowledge import property_prefix, publish_knowledge, search_knowledge
 from postgres_fixture import PostgresTestCase
-from postgres_errors import LeaseBusy, StorageConflict
+from storage.postgres_errors import LeaseBusy, StorageConflict, StorageError
+from storage.postgres_store import PostgresStore
 
 
 class PostgresStorageTests(PostgresTestCase):
     def setUp(self):
         super().setUp()
         self.prefix = "integration:" + uuid4().hex
+
+    def test_pool_checkout_times_out_and_recovers(self):
+        store = PostgresStore(self.open_connection, 600, pool_size=1, pool_timeout=0.01)
+        with store.transaction():
+            with self.assertRaisesRegex(StorageError, "connection pool exhausted"):
+                with store.transaction():
+                    self.fail("second checkout exceeded the pool capacity")
+        with store.transaction() as cursor:
+            self.assertEqual(cursor.execute("SELECT 1").fetchone(), (1,))
 
     def test_expired_records_are_hidden_before_purge(self):
         key = self.prefix
@@ -64,13 +74,13 @@ class PostgresStorageTests(PostgresTestCase):
                     previous.renew(10)
                 self.assertTrue(current.owned())
 
-    @patch("knowledge.OpenAIEmbeddings")
+    @patch("knowledge_base.knowledge.OpenAIEmbeddings")
     def test_pgvector_is_scoped_and_expires(self, model):
         self.prepare_vector_schema()
         prop = SimpleNamespace(id=self.prefix, provider="mews", source_id=self.prefix)
         other = SimpleNamespace(id=self.prefix + "-other", provider="mews", source_id=self.prefix)
         scope = property_prefix(prop)
-        connection_patch = patch("knowledge.knowledge_connection", side_effect=lambda: connect(self.database_url))
+        connection_patch = patch("knowledge_base.knowledge.knowledge_connection", side_effect=lambda: connect(self.database_url))
         connection_patch.start()
         self.addCleanup(connection_patch.stop)
 

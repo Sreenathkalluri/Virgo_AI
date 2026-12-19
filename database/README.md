@@ -12,8 +12,9 @@ PostgreSQL stores authentication records, chat history, expiring PMS data, and p
    password for `virgo_runtime` separately, for example with psql's
    `\password virgo_runtime`. Use this restricted login for the API and worker.
 4. Configure the private database and provider settings in
-   [the backend setup guide](../backend/README.md). Add approved email addresses
-   administratively before inviting users to sign up.
+   [the backend setup guide](../backend/README.md). Users can create accounts
+   without email verification; add each user's address to the appropriate
+   property's `PMS_PROPERTIES.emails` list to grant hotel access.
 
 ## Existing or separate databases
 
@@ -30,6 +31,16 @@ You can let the backend install the PMS schema by giving it a
 PMS runtime connection. The application uses its restricted login for regular
 reads and writes. For an existing database, verify the first import with
 `python -m pms_worker --once` from the backend virtual environment.
+
+## Cloudbeds reservation audit
+
+[cloudbeds_reservation_audit.sql](cloudbeds_reservation_audit.sql) is a read-only,
+parameterized query for PostgreSQL via psycopg. Bind `report_date`,
+`property_timezone`, `reservation_scope`, and `guest_scope` using the selected
+authorized property's configuration. Use `PMSCache.key` to derive the two
+scopes. The query reports creation and arrival matches separately, counts saved
+guest records without returning guest identifiers or contact details, and shows
+the worker checkpoint, any active cooldown, and whether a full import is pending.
 
 For an existing installation, apply
 [003_user_profile.sql](../backend/migrations/003_user_profile.sql) to the
@@ -61,8 +72,8 @@ database for tests that create schemas.
 For an older PMS installation, use the current PMS scripts above. They include
 the durable inbox, sync checkpoints, integration pauses and event indexes. The
 worker uses the terminal event index as part of its schema readiness check.
-The [PMS architecture guide](../backend/PMS_ARCHITECTURE.md) describes the
-inbox and rollout sequence.
+The [backend sync guide](../backend/README.md#how-data-reaches-postgresql)
+describes the inbox and worker sequence.
 
 The updated inbox records normalized event metadata. Authenticated events
 without an actionable mapping are stored as fingerprints in the observations

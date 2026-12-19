@@ -1,7 +1,7 @@
 
 import getpass
 from pwdlib import PasswordHash
-from api_dependencies import connect
+from accounts.api_dependencies import connect
 
 password = getpass.getpass("Enter your new password: ")
 

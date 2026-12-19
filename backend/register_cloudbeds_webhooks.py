@@ -4,11 +4,11 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from pms_adapter_cloudbeds import BASE_URL
-from pms_adapters import CloudbedsAdapter
-from operational_settings import operational_settings
-from pms_config import PMSError, properties
-from runtime_config import load_environment
+from pms.providers.pms_adapter_cloudbeds import BASE_URL
+from pms.providers.pms_adapters import CloudbedsAdapter
+from config.operational_settings import operational_settings
+from pms.pms_config import PMSError, properties
+from config.runtime_config import load_environment
 
 EVENTS = CloudbedsAdapter.webhook_subscriptions
 
